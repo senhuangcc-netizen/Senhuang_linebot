@@ -77,7 +77,7 @@ class TestDiagnosisCalibration(unittest.TestCase):
             sub_scores={"craftsmanship": 90, "aging_patina": 90, "style_authenticity": 90, "material_consistency": 90},
             photo_sufficiency="partial",
         )
-        self.assertEqual(app.calculate_calibrated_probability(partial), 78)
+        self.assertEqual(app.calculate_calibrated_probability(partial), 82)
 
         sufficient = make_schema(
             sub_scores={"craftsmanship": 92, "aging_patina": 90, "style_authenticity": 88, "material_consistency": 90},
@@ -119,11 +119,18 @@ class TestDiagnosisCalibration(unittest.TestCase):
         self.assertIn("【四維度檢核摘要】", high_report)
         self.assertIn("工藝痕跡：80 分", high_report)
         self.assertIn("為一件宋代青瓷盤，其當前市場參考價值約落在 TWD 150萬~300萬。", high_report)
-        self.assertIn("建議您點擊下方選單的『人工預約』", high_report)
+        self.assertIn("立即前往官方預約", high_report)
         self.assertIn("A.A.D.", high_report)
 
-        mid_report = app.format_diagnosis_report(schema, 58, "TWD 20,000~40,000")
-        self.assertIn("此物件特徵好壞參半", mid_report)
+        partial_schema = make_schema(
+            title="「宋代青瓷盤」，",
+            photo_sufficiency="partial",
+            missing_photo_angles=["底足胎骨", "圈足旋削痕"],
+        )
+        mid_report = app.format_diagnosis_report(partial_schema, 58, "TWD 20萬~40萬")
+        self.assertIn("建議補拍部位：底足胎骨、圈足旋削痕", mid_report)
+        self.assertIn("預約實體儀器初判與專家檢核", mid_report)
+        self.assertIn("TWD 20萬~40萬", mid_report)
 
         low_report = app.format_diagnosis_report(schema, 35, "TWD 3,000~6,000")
         self.assertIn("現代工藝或仿製特徵較為明顯", low_report)
@@ -308,6 +315,80 @@ class TestDiagnosisCalibration(unittest.TestCase):
         app.handle_image(img_event)
         limit_msg = app.line_bot_api.reply_message.call_args[0][1]
         self.assertEqual([item.action.label for item in limit_msg.quick_reply.items], ["開始健檢"])
+
+    def test_build_quota_and_discount_suffix(self):
+        adv_suffix = app.build_quota_and_discount_suffix({"free_limit": 50, "usage": 10, "purchased": 5, "tier": "ADVANCED"})
+        self.assertIn("本月免費/訂閱額度：40 次", adv_suffix)
+        self.assertIn("單筆儲值備用點數：5 點", adv_suffix)
+        self.assertIn("進階藏家", adv_suffix)
+        self.assertIn("NT$ 300/件", adv_suffix)
+
+        free_suffix = app.build_quota_and_discount_suffix({"free_limit": 3, "usage": 3, "purchased": 0, "tier": "FREE"})
+        self.assertIn("本月免費/訂閱額度：0 次", free_suffix)
+        self.assertIn("最高享送檢折抵 NT$ 500/件", free_suffix)
+
+    @patch("app.database")
+    def test_get_result_attaches_discount_and_booking_quick_reply(self, mock_db):
+        from linebot.models import ImageSendMessage, TextSendMessage, URIAction, MessageAction
+
+        mock_db.get_user_display_name.return_value = "Collector"
+        mock_db.get_latest_diagnosis_record.return_value = {
+            "id": 55,
+            "status": "COMPLETED",
+            "report_text": "完整健檢報告內容",
+            "card_filename": "card_55.png",
+            "category": "陶瓷",
+            "title": "宋代青瓷盤",
+            "probability": 58,
+            "valuation_text": "TWD 15萬~30萬",
+        }
+        mock_db.get_user_status_data.return_value = {
+            "free_limit": 150,
+            "usage": 5,
+            "purchased": 2,
+            "tier": "BUSINESS",
+        }
+
+        app.line_bot_api = MagicMock()
+        evt = MagicMock()
+        evt.source.user_id = "U_RES"
+        evt.message.text = "取得結果"
+        evt.reply_token = "tok_res"
+
+        app.handle_message(evt)
+        sent_messages = app.line_bot_api.reply_message.call_args[0][1]
+        self.assertEqual(len(sent_messages), 2)
+        self.assertIsInstance(sent_messages[0], TextSendMessage)
+        self.assertIn("商務旗艦", sent_messages[0].text)
+        self.assertIn("NT$ 500/件", sent_messages[0].text)
+        self.assertIsInstance(sent_messages[1], ImageSendMessage)
+        qr_items = sent_messages[1].quick_reply.items
+        self.assertEqual([i.action.label for i in qr_items], ["立即前往官方預約", "查看預約流程與地址", "補拍／再測一件"])
+        self.assertIsInstance(qr_items[0].action, URIAction)
+        self.assertEqual(qr_items[0].action.uri, "https://line.me/R/ti/p/@640aodur")
+        self.assertIsInstance(qr_items[1].action, MessageAction)
+        self.assertEqual(qr_items[1].action.text, "人工預約")
+
+        # Low probability item (<50) should NOT push aggressive booking button, only re-test / inquiry
+        mock_db.get_latest_diagnosis_record.return_value["probability"] = 32
+        app.handle_message(evt)
+        low_messages = app.line_bot_api.reply_message.call_args[0][1]
+        self.assertEqual([i.action.label for i in low_messages[-1].quick_reply.items], ["再測其他文物", "仍有疑問洽專人"])
+
+        # Rejected item should have no quick reply
+        mock_db.get_latest_diagnosis_record.return_value = {
+            "id": 56,
+            "status": "COMPLETED",
+            "report_text": "您所上傳的照片不在檢測項目內，請重新上傳其他照片，或洽真人客服。",
+            "card_filename": None,
+            "category": "其他",
+            "title": "風景照",
+            "probability": 10,
+            "valuation_text": "視實體鑑定而定",
+        }
+        app.handle_message(evt)
+        rej_messages = app.line_bot_api.reply_message.call_args[0][1]
+        self.assertIsNone(rej_messages[-1].quick_reply)
 
 
 if __name__ == "__main__":

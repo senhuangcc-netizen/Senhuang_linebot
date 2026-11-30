@@ -417,6 +417,7 @@ class AntiqueDiagnosisSchema(BaseModel):
     red_flags: List[str] = Field(default_factory=list, description="觀察到的疑點、現代機工或仿製破綻（繁體中文）")
     major_modern_fake_detected: bool = Field(..., description="是否偵測到明顯現代機工、化學作舊、樹脂翻模或硬傷疑點")
     photo_sufficiency: Literal["sufficient", "partial", "poor"] = Field(..., description="照片清晰度與角度完整度：sufficient(充足)、partial(部分角度缺漏)、poor(模糊或角度不足)")
+    missing_photo_angles: List[str] = Field(default_factory=list, description="若照片清晰度或角度不足，建議使用者補拍的具體部位（繁體中文，如底足胎骨、孔道內壁、背面銘文、側面切邊；充足時為空陣列）")
     analysis_text: str = Field(..., description="物件特徵初步客觀分析（繁體中文，180~300字，涵蓋器形、紋飾、皮殼/釉色、工藝痕跡與優缺點）")
     valuation_min_twd: int = Field(..., ge=0, description="假設為真品之市場參考估值下限（新台幣整數，如 8000、150000；若無法受理則為 0）")
     valuation_max_twd: int = Field(..., ge=0, description="假設為真品之市場參考估值上限（新台幣整數，如 15000、300000；若無法受理則為 0）")
@@ -445,7 +446,7 @@ def calculate_calibrated_probability(result: AntiqueDiagnosisSchema) -> int:
     if result.photo_sufficiency == "poor":
         score = min(score, 62)
     elif result.photo_sufficiency == "partial":
-        score = min(score, 78)
+        score = min(score, 82)
 
     return max(10, min(95, int(score)))
 
@@ -495,11 +496,22 @@ def format_diagnosis_report(result: AntiqueDiagnosisSchema, final_prob: int, val
         f"• 形制紋飾：{s.style_authenticity} 分｜材質特徵：{s.material_consistency} 分\n"
         f"• 照片完整度：{photo_label}{flag_note}"
     )
+    if result.photo_sufficiency != "sufficient":
+        clean_missing = [m.strip() for m in result.missing_photo_angles if m and m.strip()]
+        missing_hint = "、".join(clean_missing[:4]) if clean_missing else "背面、底足或近距離局部細節"
+        breakdown += f"\n• 建議補拍部位：{missing_hint}（補齊細節或預約實物檢視可提升判定把握）"
 
     if final_prob > 65:
-        advice = "此物件具備較高的時代特徵與研究價值。建議您點擊下方選單的『人工預約』，交由東方森煌古物鑑定所進行實體儀器檢測與專家判定，以獲取正式鑑定報告。"
+        advice = (
+            f"此物件具備較高的時代特徵與收藏研究價值（若為真品參考估值約 {valuation_str}）。"
+            "建議您點擊下方「立即前往官方預約」，交由東方森煌古物鑑定所進行實體儀器檢測與專家判定；"
+            "經確認為真品將核發正式鑑定卡，完整保障收藏與交易價值。"
+        )
     elif final_prob >= 50:
-        advice = "此物件特徵好壞參半。若您對此物件有特殊情感或想進一步釐清，可考慮預約實體送檢。"
+        advice = (
+            f"此物件具備部分老氣與時代特徵，但受限於平面照片無法檢視微觀工痕與胎釉／材質結構，仍存在關鍵疑點；"
+            f"若為真品市場參考估值約 {valuation_str}，建議考慮預約實體儀器初判與專家檢核，避免誤判風險或錯失高價真品。"
+        )
     else:
         advice = "此物件的現代工藝或仿製特徵較為明顯，目前不建議您花費成本進行實體送檢。建議作為一般工藝品欣賞即可。"
 
@@ -513,6 +525,56 @@ def format_diagnosis_report(result: AntiqueDiagnosisSchema, final_prob: int, val
         f"【後續送檢建議】\n{advice}\n\n"
         "⚠️ 警語：A.A.D. 乃基於 Gemini 全球資料庫以及市場實戰調校，然僅以照片判斷仍有一定誤差。雖優於個人 AI 客觀性，但尚不具備完整鑑定效益，僅供過濾及輔助使用。"
     )
+
+
+SUBSCRIPTION_APPRAISAL_DISCOUNTS = {
+    "BASIC": ("小資玩家", 100),
+    "ADVANCED": ("進階藏家", 300),
+    "BUSINESS": ("商務旗艦", 500),
+    "ADMIN": ("管理員VIP", 500),
+}
+
+
+def build_quota_and_discount_suffix(user_state: dict) -> str:
+    """組裝報告結尾的剩餘額度與實體送檢折抵權益提醒。"""
+    rem_free = max(0, int(user_state.get("free_limit", 3)) - int(user_state.get("usage", 0)))
+    rem_purchased = int(user_state.get("purchased", 0))
+    tier = str(user_state.get("tier", "FREE") or "FREE").upper()
+
+    if tier in SUBSCRIPTION_APPRAISAL_DISCOUNTS:
+        plan_name, discount_amt = SUBSCRIPTION_APPRAISAL_DISCOUNTS[tier]
+        discount_line = (
+            f"\n🎫 會員送檢折抵：您的【{plan_name}】方案享實體鑑定折抵 NT$ {discount_amt}/件（預約時出示即可折抵）。"
+        )
+    else:
+        discount_line = (
+            "\n💡 實體送檢權益：預約鑑定確認真品皆附正式鑑定卡；升級訂閱方案最高享送檢折抵 NT$ 500/件！"
+        )
+
+    return (
+        "\n\n---\n📊 目前剩餘可健檢額度：\n"
+        f"🎁 本月免費/訂閱額度：{rem_free} 次\n"
+        f"🪙 單筆儲值備用點數：{rem_purchased} 點"
+        f"{discount_line}"
+    )
+
+
+def build_result_quick_reply(probability: int, is_rejected: bool = False):
+    """根據健檢機率組裝報告末端的預約或續測 QuickReply 按鈕。"""
+    if is_rejected:
+        return None
+    from linebot.models import QuickReply, QuickReplyButton, MessageAction, URIAction
+
+    if probability >= 50:
+        return QuickReply(items=[
+            QuickReplyButton(action=URIAction(label="立即前往官方預約", uri="https://line.me/R/ti/p/@640aodur")),
+            QuickReplyButton(action=MessageAction(label="查看預約流程與地址", text="人工預約")),
+            QuickReplyButton(action=MessageAction(label="補拍／再測一件", text="AI文物健檢")),
+        ])
+    return QuickReply(items=[
+        QuickReplyButton(action=MessageAction(label="再測其他文物", text="AI文物健檢")),
+        QuickReplyButton(action=MessageAction(label="仍有疑問洽專人", text="人工預約")),
+    ])
 
 
 SYSTEM_PROMPT = """
@@ -565,6 +627,7 @@ SYSTEM_PROMPT = """
 2. 【嚴謹存疑與反趨中原則】：嚴格禁止因「禮貌、不確定或想給面子」而習慣性給出 70~80 分！古玩市場真品稀少、仿品居多，必須採取**寧嚴勿鬆、證據導向**立場：若看到任何現代工藝破綻、化學作舊或關鍵部位模糊看不清，必須誠實扣分並填入 `red_flags`。
 3. 【單一物件原則】：使用者上傳多張照片通常是同一件物品的正面、背面、底足或不同局部細節。除非照片出現「截然不同的器物類別」（如一張是玉珮、另一張是佛牌），否則預設所有照片皆為同一物件的不同角度，進行綜合比對。不可因光線、背景或角度差異而拒答。
 4. 【市場估價原則（嚴禁錨定固定區間）】：必須在「假設此件物品經確認為真品」的前提下，依器物年代、窯口/師父名氣、級別（官窯/民窯/高古精品/普品）、品相完整度給出真實差異化的新台幣整數區間（`valuation_min_twd` 與 `valuation_max_twd`）。例如：清末民初一般民窯小件或普通老玉小飾件多為數千元至兩三萬元；明清精美玉雕或中高階老佛牌視名師與期數可達數萬至數十萬元；宋元明清精品瓷器、高古文化期重器或頂級名師早期佛牌則可能達數十萬至數百萬元。切勿千篇一律給出相近的中位數區間。
+5. 【拍攝光線校準與補拍指引】：請務必區分「環境光源反光（手機閃光燈、室內燈管或玻璃反光造成的亮斑）」與「器物本身的現代拋光賊光或化學亮光」；若為明顯拍照反光且工痕、形制與紋飾自然，請勿僅因拍攝反光而過度壓低 `aging_patina` 分數。若 `photo_sufficiency` 不是 `sufficient`，請務必於 `missing_photo_angles` 列出建議補拍的具體部位（如「底足胎骨」、「孔道內壁」、「背面切邊」、「銘文落款特寫」）。
 
 # 各品類視覺鑑定重點
 - 【古玉器】：重點檢視工痕（古法砣工之線條張力、進退刀深淺過渡與微崩口 vs 現代高速機工之呆板勻稱、弧度過順與過細線條）、皮殼包漿（長期盤玩或入土之溫潤油脂光澤 vs 拋光過亮賊光/噴砂霧面）、沁色（由表及裡沿綹裂自然滲透 vs 表面浮艷酸蝕染色）、孔洞（手工對鑽喇叭孔/拉絲痕 vs 現代直筒鑽孔）。
@@ -1360,20 +1423,16 @@ def handle_message(event):
             resp_text = latest.get("report_text") or "無報告內容"
             card_filename = latest.get("card_filename")
             
-            # 獲取當前剩餘額度資訊
+            # 獲取當前剩餘額度與方案送檢折抵權益資訊
             from datetime import datetime, timezone, timedelta
             tz_tw = timezone(timedelta(hours=8))
             now = datetime.now(tz_tw)
             month_str = f"{now.year}-{now.month:02d}"
             user_state = database.get_user_status_data(user_id, month_str)
-            rem_free = user_state.get('free_limit', 3) - user_state.get('usage', 0)
-            if rem_free < 0:
-                rem_free = 0
-            rem_purchased = user_state.get('purchased', 0)
-            
-            quota_suffix = f"\n\n---\n📊 目前剩餘可健檢額度：\n🎁 本月免費/訂閱額度：{rem_free} 次\n🪙 單筆儲值備用點數：{rem_purchased} 點"
-            
-            MAX_LEN = 4800
+
+            quota_suffix = build_quota_and_discount_suffix(user_state)
+
+            MAX_LEN = 4700
             messages_to_send = []
             
             if len(resp_text) <= MAX_LEN:
@@ -1409,6 +1468,13 @@ def handle_message(event):
                         host_url = "http://localhost:8080"
                 card_url = f"{host_url}/cards/{card_filename}"
                 messages_to_send.append(ImageSendMessage(original_content_url=card_url, preview_image_url=card_url))
+
+            raw_prob = latest.get("probability")
+            prob_val = int(raw_prob) if raw_prob is not None else 0
+            is_rejected_result = "不在檢測項目內" in resp_text
+            result_qr = build_result_quick_reply(prob_val, is_rejected=is_rejected_result)
+            if result_qr and messages_to_send:
+                messages_to_send[-1].quick_reply = result_qr
             
             line_bot_api.reply_message(event.reply_token, messages_to_send)
             return
