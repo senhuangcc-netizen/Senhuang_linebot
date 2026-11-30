@@ -252,6 +252,63 @@ class TestDiagnosisCalibration(unittest.TestCase):
             "您所上傳的照片不在檢測項目內，請重新上傳其他照片，或洽真人客服。",
         )
 
+    def test_build_staging_quick_reply_under_and_at_limit(self):
+        from linebot.models import MessageAction, CameraAction
+
+        qr_under = app.build_staging_quick_reply(1)
+        self.assertEqual(len(qr_under.items), 2)
+        self.assertIsInstance(qr_under.items[0].action, MessageAction)
+        self.assertEqual(qr_under.items[0].action.label, "開始健檢")
+        self.assertEqual(qr_under.items[0].action.text, "開始健檢")
+        self.assertIsInstance(qr_under.items[1].action, CameraAction)
+        self.assertEqual(qr_under.items[1].action.label, "拍照")
+
+        qr_limit = app.build_staging_quick_reply(8)
+        self.assertEqual(len(qr_limit.items), 1)
+        self.assertIsInstance(qr_limit.items[0].action, MessageAction)
+        self.assertEqual(qr_limit.items[0].action.label, "開始健檢")
+
+    @patch("app.database")
+    def test_handle_image_and_text_staging_quick_replies(self, mock_db):
+        mock_db.get_user_mode.return_value = "AI"
+        mock_db.get_user_display_name.return_value = "Tester"
+        mock_db.get_user_status_data.return_value = {
+            "free_limit": 3,
+            "usage": 0,
+            "purchased": 0,
+            "tier": "FREE",
+        }
+
+        app.line_bot_api = MagicMock()
+        mock_content = MagicMock()
+        mock_content.iter_content.return_value = [b"fake_jpg"]
+        app.line_bot_api.get_message_content.return_value = mock_content
+        app.user_images = {}
+
+        img_event = MagicMock()
+        img_event.source.user_id = "U_QR"
+        img_event.message.id = "msg_1"
+        img_event.reply_token = "tok_img"
+
+        app.handle_image(img_event)
+        sent_msg = app.line_bot_api.reply_message.call_args[0][1]
+        self.assertEqual([item.action.label for item in sent_msg.quick_reply.items], ["開始健檢", "拍照"])
+
+        txt_event = MagicMock()
+        txt_event.source.user_id = "U_QR"
+        txt_event.message.text = "底足特寫說明"
+        txt_event.reply_token = "tok_txt"
+
+        app.handle_message(txt_event)
+        sent_txt_msg = app.line_bot_api.reply_message.call_args[0][1]
+        self.assertEqual([item.action.label for item in sent_txt_msg.quick_reply.items], ["開始健檢", "拍照"])
+
+        # Simulate reaching 8 photos already
+        app.user_images["U_QR"] = [{"data": b"x", "mime_type": "image/jpeg"} for _ in range(8)]
+        app.handle_image(img_event)
+        limit_msg = app.line_bot_api.reply_message.call_args[0][1]
+        self.assertEqual([item.action.label for item in limit_msg.quick_reply.items], ["開始健檢"])
+
 
 if __name__ == "__main__":
     unittest.main()

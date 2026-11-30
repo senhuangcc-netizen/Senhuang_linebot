@@ -1180,6 +1180,15 @@ def ecpay_return():
 # 5. 訊息處理邏輯
 # ==========================================
 
+def build_staging_quick_reply(img_count):
+    """根據目前暫存照片數量組裝 QuickReply（未達 8 張上限時顯示「開始健檢」與「拍照」）。"""
+    from linebot.models import QuickReply, QuickReplyButton, MessageAction, CameraAction
+
+    items = [QuickReplyButton(action=MessageAction(label="開始健檢", text="開始健檢"))]
+    if img_count < 8:
+        items.append(QuickReplyButton(action=CameraAction(label="拍照")))
+    return QuickReply(items=items)
+
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     user_id = event.source.user_id
@@ -1631,9 +1640,7 @@ def handle_message(event):
         text_count = sum(1 for item in user_images[user_id] if isinstance(item, str))
         
         msg = f"📝 已收到您的文字說明 (目前暫存 {img_count} 張照片, {text_count} 則說明)。\n\n請問還有其他要補充的照片或描述嗎？\n若已傳送完畢，請點擊下方『開始健檢』或輸入「開始健檢」以取得分析結果。"
-        from linebot.models import QuickReply, QuickReplyButton, MessageAction
-        quick_reply = QuickReply(items=[QuickReplyButton(action=MessageAction(label="開始健檢", text="開始健檢"))])
-        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg, quick_reply=quick_reply))
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg, quick_reply=build_staging_quick_reply(img_count)))
 
 @handler.add(MessageEvent, message=ImageMessage)
 def handle_image(event):
@@ -1658,7 +1665,10 @@ def handle_image(event):
                 if current_mode == "AI":
                     line_bot_api.reply_message(
                         event.reply_token,
-                        TextSendMessage(text="⚠️ 單次文物健檢的照片上限為 8 張，已達上限，無法再新增照片。\n若已上傳完畢，請輸入『開始健檢』。\n\n（系統將以前 8 張照片進行分析，且仍會扣除健檢額度）")
+                        TextSendMessage(
+                            text="⚠️ 單次文物健檢的照片上限為 8 張，已達上限，無法再新增照片。\n若已上傳完畢，請點擊下方『開始健檢』。\n\n（系統將以前 8 張照片進行分析，且仍會扣除健檢額度）",
+                            quick_reply=build_staging_quick_reply(img_count),
+                        )
                     )
                 return
 
@@ -1691,9 +1701,7 @@ def handle_image(event):
                 database.set_user_mode(user_id, "HUMAN")
                 return
             msg = f"✅ 已收到照片 (目前暫存 {img_count} 張照片, {text_count} 則說明)。\n\n請問還有其他角度（如底部、特寫）或文字補充嗎？\n若已傳送完畢，請點擊下方『開始健檢』或輸入「開始健檢」以取得分析結果。"
-            from linebot.models import QuickReply, QuickReplyButton, MessageAction
-            quick_reply = QuickReply(items=[QuickReplyButton(action=MessageAction(label="開始健檢", text="開始健檢"))])
-            line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg, quick_reply=quick_reply))
+            line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg, quick_reply=build_staging_quick_reply(img_count)))
 
     except Exception as e:
         print(f"Image Receive Error: {e}")
