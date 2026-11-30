@@ -2,19 +2,67 @@ import os
 import io
 import json
 import uuid
+import threading
 from datetime import datetime
 import urllib.request
 from PIL import Image, ImageDraw, ImageFont
 
-# 字型設定 (自動下載 NotoSansTC 確保中文正常顯示)
-FONT_PATH = "NotoSansTC-Bold.otf"
-FONT_URL = "https://github.com/googlefonts/noto-cjk/raw/main/Sans/OTF/TraditionalChinese/NotoSansCJKtc-Bold.otf"
+# 字型設定 (優先使用專案內建 static/NotoSansTC-Bold.otf，若遺失或損毀則安全重試並原子寫入)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FONT_PATH = os.path.join(BASE_DIR, "static", "NotoSansTC-Bold.otf")
+FONT_URLS = [
+    "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/TC/NotoSansTC-Bold.otf",
+    "https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/TraditionalChinese/NotoSansCJKtc-Bold.otf",
+    "https://cdn.jsdelivr.net/gh/googlefonts/noto-cjk@main/Sans/OTF/TraditionalChinese/NotoSansCJKtc-Bold.otf",
+]
+_FONT_LOCK = threading.Lock()
+
+
+def _download_valid_font(target_path):
+    """從多個鏡像安全下載字型至暫存檔，通過 Pillow 驗證後再原子替換，避免半殘檔案污染磁碟。"""
+    os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
+    tmp_path = f"{target_path}.{uuid.uuid4().hex[:8]}.tmp"
+    for url in FONT_URLS:
+        try:
+            print(f"Downloading font from {url}...")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            # 驗證字型檔完整可讀，避免損毀檔案被替換成正式字型
+            ImageFont.truetype(tmp_path, 20)
+            os.replace(tmp_path, target_path)
+            return True
+        except Exception as e:
+            print(f"Font download failed from {url}: {e}")
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    return False
+
 
 def get_font(size):
     try:
-        if not os.path.exists(FONT_PATH):
-            print(f"Downloading font from {FONT_URL}...")
-            urllib.request.urlretrieve(FONT_URL, FONT_PATH)
+        if os.path.exists(FONT_PATH):
+            try:
+                return ImageFont.truetype(FONT_PATH, size)
+            except Exception as load_err:
+                print(f"Existing font corrupted ({load_err}), removing and re-downloading...")
+                with _FONT_LOCK:
+                    if os.path.exists(FONT_PATH):
+                        try:
+                            os.remove(FONT_PATH)
+                        except OSError:
+                            pass
+
+        with _FONT_LOCK:
+            if not os.path.exists(FONT_PATH):
+                _download_valid_font(FONT_PATH)
         return ImageFont.truetype(FONT_PATH, size)
     except Exception as e:
         print(f"Font loading error: {e}")
@@ -115,10 +163,21 @@ def generate_ig_card(user_id, title, prob, valuation, image_bytes, output_dir="c
     # === 區塊 1：頂部標題 (y: 70~220) ===
     draw_centered_text("A.A.D", 72, font_xxl, (255, 255, 255, 255), shadow_color=(0, 255, 255, 200), offset=2)
 
-    # 品名框
+    # 品名框 (自動依文字寬度縮放字級，避免長品名超出框線)
     title_box_top = 148
-    draw.rectangle([(160, title_box_top), (640, title_box_top + 65)], fill=(0, 20, 55, 220), outline=(0, 200, 255, 200), width=2)
-    draw_centered_text(title, title_box_top + 10, font_xl, (255, 255, 255, 255))
+    title_box_height = 65
+    draw.rectangle([(160, title_box_top), (640, title_box_top + title_box_height)], fill=(0, 20, 55, 220), outline=(0, 200, 255, 200), width=2)
+    title_font = font_xl
+    for sz in (40, 36, 32, 28, 24):
+        candidate_font = get_font(sz)
+        tb = draw.textbbox((0, 0), title, font=candidate_font)
+        if (tb[2] - tb[0]) <= 450:
+            title_font = candidate_font
+            break
+        title_font = candidate_font
+    tb = draw.textbbox((0, 0), title, font=title_font)
+    title_y = title_box_top + (title_box_height - (tb[3] - tb[1])) // 2 - tb[1]
+    draw_centered_text(title, title_y, title_font, (255, 255, 255, 255))
 
     # === 區塊 2：圓形照片 — 居中，y: 230~590 ===
     circle_size = 360

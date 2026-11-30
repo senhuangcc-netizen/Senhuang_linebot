@@ -390,6 +390,26 @@ class TestDiagnosisCalibration(unittest.TestCase):
         rej_messages = app.line_bot_api.reply_message.call_args[0][1]
         self.assertIsNone(rej_messages[-1].quick_reply)
 
+    def test_ig_card_bundled_font_and_corrupt_recovery(self):
+        import tempfile
+        from PIL import ImageFont
+        import ig_card_generator
+
+        self.assertTrue(os.path.exists(ig_card_generator.FONT_PATH))
+        font = ig_card_generator.get_font(40)
+        self.assertIsInstance(font, ImageFont.FreeTypeFont)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            corrupt_path = os.path.join(tmpdir, "corrupt.otf")
+            with open(corrupt_path, "wb") as f:
+                f.write(b"not-a-valid-font")
+
+            with patch.object(ig_card_generator, "FONT_PATH", corrupt_path), \
+                 patch.object(ig_card_generator, "_download_valid_font", return_value=False) as mock_dl:
+                ig_card_generator.get_font(24)
+                mock_dl.assert_called_once_with(corrupt_path)
+                self.assertFalse(os.path.exists(corrupt_path))
+
 
 if __name__ == "__main__":
     unittest.main()
