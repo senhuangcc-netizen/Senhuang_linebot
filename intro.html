@@ -7,6 +7,9 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <style>
+        html {
+            scroll-behavior: smooth;
+        }
         body {
             font-family: 'Noto Sans TC', sans-serif;
             background-color: #f8f9fa;
@@ -26,21 +29,114 @@
                 <span class="text-yellow-600 font-bold text-lg tracking-wider">東方森煌</span>
                 <span class="text-gray-400 text-xs px-2 py-0.5 border border-gray-700 rounded">A.A.D 智能文物健檢</span>
             </div>
-            <a href="https://www.senhuang.org/" class="text-sm text-gray-300 hover:text-white transition flex items-center bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-full">
-                <i class="fa-solid fa-house mr-2"></i> 返回官網主頁
-            </a>
+            <div class="flex items-center space-x-3">
+                <a href="#updates" class="hidden sm:inline-flex items-center text-xs font-semibold text-yellow-400 hover:text-yellow-300 border border-yellow-500/40 bg-yellow-500/10 hover:bg-yellow-500/20 px-3.5 py-2 rounded-full transition">
+                    <span class="w-2 h-2 rounded-full bg-yellow-400 mr-2 animate-pulse"></span>v2.0 系統更新消息
+                </a>
+                <a href="https://www.senhuang.org/" class="text-sm text-gray-300 hover:text-white transition flex items-center bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-full">
+                    <i class="fa-solid fa-house mr-2"></i> 返回官網主頁
+                </a>
+            </div>
         </div>
     </nav>
 
     <!-- Hero Section -->
     <header class="hero-pattern text-white py-20">
         <div class="container mx-auto px-6 text-center">
-            <div class="inline-block bg-yellow-600 text-black font-bold px-4 py-1 rounded-full mb-4 text-sm tracking-widest">LINE BOT 專屬服務</div>
+            <div class="inline-block bg-yellow-600 text-black font-bold px-4 py-1 rounded-full mb-4 text-sm tracking-widest">LINE BOT 專屬服務 • v2.0 全面升級</div>
             <h1 class="text-5xl font-extrabold mb-6 tracking-wider">A.A.D 智能文物健檢</h1>
-            <p class="text-xl font-light mb-8 text-gray-300 max-w-2xl mx-auto">Ai Antique Diagnosis - 結合 Google Gemini 視覺模型與市場大數據，為藏家提供第一線的古物特徵分析與初步過濾。</p>
-            <p class="text-sm text-gray-400">研發單位：東方森煌古物鑑定所</p>
+            <p class="text-xl font-light mb-6 text-gray-300 max-w-2xl mx-auto">Ai Antique Diagnosis - 結合最新 Google Gemini 4 視覺推理模型與市場大數據，為藏家提供第一線的古物特徵分析與初步過濾。</p>
+            <p class="text-sm text-gray-400 mb-8">研發單位：東方森煌古物鑑定所</p>
+            <a href="#updates" class="inline-flex items-center text-sm font-medium text-yellow-400 hover:text-yellow-300 border border-yellow-500/40 bg-yellow-500/10 hover:bg-yellow-500/20 px-5 py-2.5 rounded-full transition">
+                <i class="fa-solid fa-bullhorn mr-2"></i> 查看 A.A.D 2.0 更新消息 <i class="fa-solid fa-arrow-down ml-2 text-xs"></i>
+            </a>
         </div>
     </header>
+
+    <!-- System Updates Section (未來版本可依時間軸由上往下新增) -->
+    <section id="updates" class="py-16 bg-gradient-to-b from-slate-50 to-white border-b border-gray-200">
+        <div class="container mx-auto px-6 max-w-5xl">
+            <div class="flex flex-col md:flex-row md:items-end justify-between mb-10 pb-4 border-b border-gray-200">
+                <div>
+                    <div class="inline-flex items-center text-xs font-bold uppercase tracking-widest text-yellow-700 bg-yellow-100 px-3 py-1 rounded-full mb-3">
+                        <i class="fa-solid fa-rocket mr-1.5"></i> System Release Notes
+                    </div>
+                    <h2 class="text-3xl font-bold text-gray-800">系統更新消息</h2>
+                </div>
+                <p class="text-sm text-gray-500 mt-2 md:mt-0">持續優化 AI 鑑別準確度、操作體驗與圖卡品質</p>
+            </div>
+
+            <!-- Release Entry: v2.0 -->
+            <article class="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
+                <div class="bg-gray-900 text-white px-6 py-5 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center space-x-3">
+                        <span class="bg-yellow-500 text-gray-950 font-extrabold text-xs px-3 py-1 rounded-full tracking-wider">A.A.D v2.0</span>
+                        <h3 class="text-lg md:text-xl font-bold">Gemini 4 引擎與四維度精準鑑別大改版</h3>
+                    </div>
+                    <span class="text-xs font-mono text-gray-300 bg-gray-800 border border-gray-700 px-3 py-1 rounded-full">
+                        <i class="fa-regular fa-calendar mr-1.5 text-yellow-400"></i>2026-11-30 上線
+                    </span>
+                </div>
+
+                <div class="p-6 md:p-8 grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <!-- Update 1 -->
+                    <div class="flex items-start space-x-4 p-4 rounded-xl bg-slate-50 border border-slate-100">
+                        <div class="w-10 h-10 rounded-lg bg-yellow-100 text-yellow-700 flex items-center justify-center shrink-0 text-lg">
+                            <i class="fa-solid fa-brain"></i>
+                        </div>
+                        <div>
+                            <h4 class="font-bold text-gray-800 mb-1">1. 升級 Gemini 4 高解析視覺推理引擎</h4>
+                            <p class="text-sm text-gray-600 leading-relaxed">全面升級為最新 <strong>Google Gemini 4</strong> 模型並開啟高解析度讀圖，同時加入「拍攝光線校準」機制，能區分手機閃光燈／室內燈管反光與器物本身的現代賊光，大幅降低環境光誤判。</p>
+                        </div>
+                    </div>
+
+                    <!-- Update 2 -->
+                    <div class="flex items-start space-x-4 p-4 rounded-xl bg-slate-50 border border-slate-100">
+                        <div class="w-10 h-10 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0 text-lg">
+                            <i class="fa-solid fa-sliders"></i>
+                        </div>
+                        <div>
+                            <h4 class="font-bold text-gray-800 mb-1">2. 四維度評分校準與去錨定估價</h4>
+                            <p class="text-sm text-gray-600 leading-relaxed">改由「工藝痕跡、皮殼包漿、形制紋飾、材質特徵」四維度獨立給分，配合疑點扣分與照片完整度校準，徹底改善真品率集中於 75% 與估價重複問題，並於角度缺漏時主動列出<strong>建議補拍部位</strong>。</p>
+                        </div>
+                    </div>
+
+                    <!-- Update 3 -->
+                    <div class="flex items-start space-x-4 p-4 rounded-xl bg-slate-50 border border-slate-100">
+                        <div class="w-10 h-10 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 text-lg">
+                            <i class="fa-solid fa-bolt"></i>
+                        </div>
+                        <div>
+                            <h4 class="font-bold text-gray-800 mb-1">3. 非同步即時互動與一鍵預約送檢</h4>
+                            <p class="text-sm text-gray-600 leading-relaxed">採用背景分析＋「取得結果」拉取機制防止逾時；傳送照片後直接提供<strong>「開始健檢／拍照」</strong>雙快捷鍵（上限 8 張）；報告結尾新增<strong>一鍵官方預約</strong>按鈕與<strong>會員送檢折抵權益</strong>動態提示。</p>
+                        </div>
+                    </div>
+
+                    <!-- Update 4 -->
+                    <div class="flex items-start space-x-4 p-4 rounded-xl bg-slate-50 border border-slate-100">
+                        <div class="w-10 h-10 rounded-lg bg-cyan-100 text-cyan-700 flex items-center justify-center shrink-0 text-lg">
+                            <i class="fa-solid fa-id-card"></i>
+                        </div>
+                        <div>
+                            <h4 class="font-bold text-gray-800 mb-1">4. Cyberpunk 診斷圖卡高清升級</h4>
+                            <p class="text-sm text-gray-600 leading-relaxed">系統內建繁體中文粗體字型與載入自癒保護，完全根治圖卡字體過小與中文亂碼問題；同時新增長品名自動縮放與多餘標點清理，分享圖卡更俐落清晰。</p>
+                        </div>
+                    </div>
+
+                    <!-- Update 5 (Full Width Highlight) -->
+                    <div class="md:col-span-2 flex items-start space-x-4 p-4 rounded-xl bg-amber-50/70 border border-amber-200/70">
+                        <div class="w-10 h-10 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 text-lg">
+                            <i class="fa-solid fa-shield-halved"></i>
+                        </div>
+                        <div>
+                            <h4 class="font-bold text-gray-800 mb-1">5. 會員額度週年重置與異常自動退點機制</h4>
+                            <p class="text-sm text-gray-600 leading-relaxed">實作訂閱用戶專屬「週年重置日」自動刷新邏輯（涵蓋定期定額與特殊週期會員），並強化藍新金流加密驗證；若分析過程發生意外錯誤，系統將自動全額退還該次健檢額度，保障藏家權益。</p>
+                        </div>
+                    </div>
+                </div>
+            </article>
+        </div>
+    </section>
 
     <!-- Core Features -->
     <section class="py-16 bg-white">
@@ -114,8 +210,8 @@
             <div class="relative border-l-4 border-yellow-500 ml-3 md:ml-1/2">
                 <div class="mb-8 pl-8 relative">
                     <div class="absolute w-6 h-6 bg-yellow-500 rounded-full -left-[14px] top-1 border-4 border-white"></div>
-                    <h4 class="text-lg font-bold text-gray-800">步驟 1：啟動 AI 模式 + 上傳圖片</h4>
-                    <p class="text-gray-600 mt-2">點擊 LINE 選單的「開始健檢」啟動 AI 模式。隨後，使用者可連續傳送物件的完整正面、背面、底足、特寫等照片。系統會啟動防呆機制進行暫存，並詢問是否還有其他照片。</p>
+                    <h4 class="text-lg font-bold text-gray-800">步驟 1：啟動 AI 模式 + 上傳多角度圖片</h4>
+                    <p class="text-gray-600 mt-2">點擊 LINE 選單的「AI文物健檢」啟動模式後，可直接點選快捷按鈕「拍照」或「開啟相簿」連續傳送物件的正面、背面、底足、特寫等照片（單次最多 8 張）。每傳送一張皆可透過下方「開始健檢／拍照」快捷按鈕繼續補拍。</p>
                 </div>
                 <div class="mb-8 pl-8 relative">
                     <div class="absolute w-6 h-6 bg-yellow-500 rounded-full -left-[14px] top-1 border-4 border-white"></div>
@@ -125,12 +221,12 @@
                 <div class="mb-8 pl-8 relative">
                     <div class="absolute w-6 h-6 bg-yellow-500 rounded-full -left-[14px] top-1 border-4 border-white"></div>
                     <h4 class="text-lg font-bold text-gray-800">步驟 3：按下『開始健檢』啟動背景分析</h4>
-                    <p class="text-gray-600 mt-2">照片或描述傳送完畢後，點擊『開始健檢』。系統將立刻回傳確認訊息並於背景啟動 Gemini 分析與報告卡片繪製，分析約需 30 秒。</p>
+                    <p class="text-gray-600 mt-2">照片或描述傳送完畢後，點擊『開始健檢』。系統將立刻回傳確認訊息並於背景啟動 Gemini 4 四維度分析與圖卡繪製，分析約需 30 秒。</p>
                 </div>
                 <div class="pl-8 relative">
                     <div class="absolute w-6 h-6 bg-yellow-500 rounded-full -left-[14px] top-1 border-4 border-white"></div>
                     <h4 class="text-lg font-bold text-gray-800">步驟 4：點擊『取得結果』讀取健檢報告</h4>
-                    <p class="text-gray-600 mt-2">約過 30 秒後，點擊對話框中的快捷按鈕或圖文選單的『取得結果』。系統將以新產生的 Token 即時從資料庫載入您的完整分析報告與圖卡回傳。</p>
+                    <p class="text-gray-600 mt-2">約過 30 秒後，點擊對話框快捷按鈕『取得結果』。系統將回傳四維度檢核摘要、補拍建議、參考估值、會員送檢折抵提醒與專屬高清圖卡，具潛力物件可一鍵前往官方預約實體鑑定。</p>
                 </div>
             </div>
         </div>
