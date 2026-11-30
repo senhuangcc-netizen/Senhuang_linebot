@@ -1,0 +1,257 @@
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+
+# Mock all environment variables before importing app
+os.environ.setdefault("LINE_CHANNEL_ACCESS_TOKEN", "mock_token")
+os.environ.setdefault("LINE_CHANNEL_SECRET", "mock_secret")
+os.environ.setdefault("DATABASE_URL", "postgresql://mock_user:mock_pass@localhost:5432/mock_db")
+os.environ.setdefault("GEMINI_API_KEY", "AIzaSyMockKeyForTesting")
+
+import database
+database.get_connection = MagicMock(return_value=None)
+database.init_db = MagicMock()
+
+from google.genai import types
+import app
+
+
+def make_schema(**overrides):
+    data = {
+        "is_valid_antique": True,
+        "category": "玉器",
+        "title": "漢代風格玉豬",
+        "sub_scores": {
+            "craftsmanship": 80,
+            "aging_patina": 80,
+            "style_authenticity": 80,
+            "material_consistency": 80,
+        },
+        "positive_features": ["八刀法線條俐落", "表面具自然土沁"],
+        "red_flags": [],
+        "major_modern_fake_detected": False,
+        "photo_sufficiency": "sufficient",
+        "analysis_text": "整體器形呈現典型漢代八刀玉豬特徵，線條轉折剛勁，表面呈自然微弱玻璃與油脂複合光澤，孔道痕跡亦具年代特徵，惟部分陰刻線內部需搭配實體顯微觀察。",
+        "valuation_min_twd": 30000,
+        "valuation_max_twd": 65000,
+    }
+    data.update(overrides)
+    if isinstance(data["sub_scores"], dict):
+        data["sub_scores"] = app.SubScores(**data["sub_scores"])
+    return app.AntiqueDiagnosisSchema(**data)
+
+
+class TestDiagnosisCalibration(unittest.TestCase):
+    def test_gemini4_model_and_config(self):
+        self.assertEqual(app.gemini_model_name, "gemini-4-hydrogen")
+        self.assertEqual(
+            app.gemini_config.media_resolution,
+            types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+        )
+        self.assertIs(app.gemini_config.response_schema, app.AntiqueDiagnosisSchema)
+        self.assertEqual(app.gemini_config.response_mime_type, "application/json")
+        self.assertIsNone(app.gemini_config.temperature)
+        self.assertGreaterEqual(app.gemini_config.max_output_tokens, 8192)
+        self.assertNotIn("TWD 10萬~15萬", app.SYSTEM_PROMPT)
+        self.assertNotIn('"85%"', app.SYSTEM_PROMPT)
+
+    def test_calibrated_probability_modern_fake_capped(self):
+        fake = make_schema(
+            sub_scores={"craftsmanship": 60, "aging_patina": 55, "style_authenticity": 65, "material_consistency": 60},
+            red_flags=["機械高速打磨圓弧痕", "酸蝕表面浮色"],
+            major_modern_fake_detected=True,
+        )
+        prob = app.calculate_calibrated_probability(fake)
+        # Weighted is 60, capped at 44, minus 3*(2-1)=41
+        self.assertEqual(prob, 41)
+        self.assertLessEqual(prob, 44)
+
+    def test_calibrated_probability_photo_sufficiency_caps(self):
+        poor = make_schema(
+            sub_scores={"craftsmanship": 90, "aging_patina": 90, "style_authenticity": 90, "material_consistency": 90},
+            photo_sufficiency="poor",
+        )
+        self.assertEqual(app.calculate_calibrated_probability(poor), 62)
+
+        partial = make_schema(
+            sub_scores={"craftsmanship": 90, "aging_patina": 90, "style_authenticity": 90, "material_consistency": 90},
+            photo_sufficiency="partial",
+        )
+        self.assertEqual(app.calculate_calibrated_probability(partial), 78)
+
+        sufficient = make_schema(
+            sub_scores={"craftsmanship": 92, "aging_patina": 90, "style_authenticity": 88, "material_consistency": 90},
+            photo_sufficiency="sufficient",
+        )
+        self.assertEqual(app.calculate_calibrated_probability(sufficient), 90)
+
+    def test_calibrated_probability_bounds(self):
+        low = make_schema(
+            sub_scores={"craftsmanship": 5, "aging_patina": 5, "style_authenticity": 5, "material_consistency": 5},
+            red_flags=["flag1", "flag2", "flag3", "flag4"],
+            major_modern_fake_detected=True,
+        )
+        self.assertEqual(app.calculate_calibrated_probability(low), 10)
+
+        high = make_schema(
+            sub_scores={"craftsmanship": 100, "aging_patina": 100, "style_authenticity": 100, "material_consistency": 100},
+            photo_sufficiency="sufficient",
+        )
+        self.assertEqual(app.calculate_calibrated_probability(high), 95)
+
+    def test_format_twd_valuation(self):
+        self.assertEqual(app.format_twd_valuation(8000, 25000), "TWD 8,000~25,000")
+        self.assertEqual(app.format_twd_valuation(150000, 300000), "TWD 15萬~30萬")
+        self.assertEqual(app.format_twd_valuation(125000, 250000), "TWD 12.5萬~25萬")
+        self.assertEqual(app.format_twd_valuation(300000, 150000), "TWD 15萬~30萬")
+        self.assertEqual(app.format_twd_valuation(50000, 50000), "TWD 5萬")
+        self.assertEqual(app.format_twd_valuation(0, 0), "視實體鑑定而定")
+
+    def test_format_diagnosis_report_tiers_and_rejection(self):
+        rejected = make_schema(is_valid_antique=False, valuation_min_twd=0, valuation_max_twd=0)
+        self.assertEqual(
+            app.format_diagnosis_report(rejected, 10, "視實體鑑定而定"),
+            "您所上傳的照片不在檢測項目內，請重新上傳其他照片，或洽真人客服。",
+        )
+
+        schema = make_schema(title="「宋代青瓷盤」，")
+        high_report = app.format_diagnosis_report(schema, 72, "TWD 150萬~300萬")
+        self.assertIn("【四維度檢核摘要】", high_report)
+        self.assertIn("工藝痕跡：80 分", high_report)
+        self.assertIn("為一件宋代青瓷盤，其當前市場參考價值約落在 TWD 150萬~300萬。", high_report)
+        self.assertIn("建議您點擊下方選單的『人工預約』", high_report)
+        self.assertIn("A.A.D.", high_report)
+
+        mid_report = app.format_diagnosis_report(schema, 58, "TWD 20,000~40,000")
+        self.assertIn("此物件特徵好壞參半", mid_report)
+
+        low_report = app.format_diagnosis_report(schema, 35, "TWD 3,000~6,000")
+        self.assertIn("現代工藝或仿製特徵較為明顯", low_report)
+
+    @patch("app.database")
+    @patch("app.client")
+    @patch("app.ig_card_generator")
+    def test_run_diagnosis_task_structured_output(self, mock_card, mock_gemini_client, mock_db):
+        mock_db.get_user_mode.return_value = "AI"
+        mock_db.get_user_status_data.return_value = {
+            "free_limit": 8,
+            "usage": 1,
+            "purchased": 0,
+            "tier": "BASIC",
+        }
+        mock_db.get_user_display_name.return_value = "Roger Lu"
+        mock_db.create_pending_diagnosis.return_value = 999
+        mock_db.consume_quota.return_value = (True, 6, 0, False)
+        mock_card.generate_ig_card.return_value = "card_123.png"
+
+        parsed_schema = make_schema(
+            category="陶瓷",
+            title="清乾隆青花纏枝蓮紋盤，",
+            sub_scores={"craftsmanship": 40, "aging_patina": 35, "style_authenticity": 45, "material_consistency": 40},
+            red_flags=["胎土過白緊緻如現代瓷", "青花料發色漂浮無沉入感"],
+            major_modern_fake_detected=True,
+            photo_sufficiency="sufficient",
+            valuation_min_twd=12000,
+            valuation_max_twd=28000,
+        )
+        mock_response = MagicMock()
+        mock_response.parsed = parsed_schema
+        mock_response.text = parsed_schema.model_dump_json()
+        mock_gemini_client.models.generate_content.return_value = mock_response
+
+        app.line_bot_api = MagicMock()
+        app.line_bot_api.get_profile.return_value.display_name = "Roger Lu"
+        app.user_images = {"U_STRUCT": [{"data": b"img_bytes", "mime_type": "image/jpeg"}]}
+
+        mock_event = MagicMock()
+        mock_event.source.user_id = "U_STRUCT"
+        mock_event.message.text = "開始健檢"
+        mock_event.reply_token = "tok_struct"
+
+        class SyncThread:
+            def __init__(self, target, args=(), kwargs=None, daemon=True):
+                self.target = target
+                self.args = args
+                self.kwargs = kwargs or {}
+
+            def start(self):
+                self.target(*self.args, **self.kwargs)
+
+        with patch("threading.Thread", SyncThread):
+            app.handle_message(mock_event)
+
+        # Weighted = 0.3*40 + 0.3*35 + 0.2*45 + 0.2*40 = 12 + 10.5 + 9 + 8 = 39.5 -> 40;
+        # major_modern_fake_detected=True & 2 red_flags -> min(40,44) - 3 = 37
+        mock_card.generate_ig_card.assert_called_once_with(
+            "U_STRUCT", "清乾隆青花纏枝蓮紋盤", "37%", "TWD 12,000~28,000", b"img_bytes", user_name="Roger Lu"
+        )
+        mock_db.consume_quota.assert_called_once()
+        mock_db.complete_diagnosis_record.assert_called_once()
+        call_args = mock_db.complete_diagnosis_record.call_args[0]
+        self.assertEqual(call_args[0], 999)
+        self.assertEqual(call_args[1], "陶瓷")
+        self.assertEqual(call_args[2], "清乾隆青花纏枝蓮紋盤")
+        self.assertEqual(call_args[3], 37)
+        self.assertEqual(call_args[4], "TWD 12,000~28,000")
+        self.assertEqual(call_args[5], 12000)
+        self.assertEqual(call_args[6], 28000)
+        self.assertEqual(call_args[7], "card_123.png")
+        self.assertIn("真品機率評估為：37%", call_args[8])
+
+    @patch("app.database")
+    @patch("app.client")
+    @patch("app.ig_card_generator")
+    def test_run_diagnosis_task_rejected_no_quota_consumed(self, mock_card, mock_gemini_client, mock_db):
+        mock_db.get_user_mode.return_value = "AI"
+        mock_db.get_user_status_data.return_value = {
+            "free_limit": 3,
+            "usage": 0,
+            "purchased": 0,
+            "tier": "FREE",
+        }
+        mock_db.get_user_display_name.return_value = "Test"
+        mock_db.create_pending_diagnosis.return_value = 1001
+
+        rejected_schema = make_schema(
+            is_valid_antique=False,
+            category="其他",
+            title="現代風景照片",
+            valuation_min_twd=0,
+            valuation_max_twd=0,
+        )
+        mock_response = MagicMock()
+        mock_response.parsed = rejected_schema
+        mock_response.text = rejected_schema.model_dump_json()
+        mock_gemini_client.models.generate_content.return_value = mock_response
+
+        app.line_bot_api = MagicMock()
+        app.user_images = {"U_REJ": [{"data": b"img", "mime_type": "image/jpeg"}]}
+
+        mock_event = MagicMock()
+        mock_event.source.user_id = "U_REJ"
+        mock_event.message.text = "開始健檢"
+        mock_event.reply_token = "tok_rej"
+
+        class SyncThread:
+            def __init__(self, target, args=(), kwargs=None, daemon=True):
+                self.target = target
+                self.args = args
+                self.kwargs = kwargs or {}
+
+            def start(self):
+                self.target(*self.args, **self.kwargs)
+
+        with patch("threading.Thread", SyncThread):
+            app.handle_message(mock_event)
+
+        mock_card.generate_ig_card.assert_not_called()
+        mock_db.consume_quota.assert_not_called()
+        mock_db.complete_diagnosis_record.assert_called_once()
+        self.assertEqual(
+            mock_db.complete_diagnosis_record.call_args[0][8],
+            "您所上傳的照片不在檢測項目內，請重新上傳其他照片，或洽真人客服。",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

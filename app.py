@@ -379,7 +379,7 @@ line_bot_api = LineBotApi(LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=55000)
+    http_options=types.HttpOptions(timeout=90000)
 )
 
 # ==========================================
@@ -395,11 +395,129 @@ user_images = {}
 MONTHLY_LIMIT = 8
 
 # ==========================================
-# 3. Gemini 模型設定 (東方森煌專屬人設)
+# 3. Gemini 模型設定 (東方森煌專屬人設與結構化評分)
 # ==========================================
+from typing import List, Literal
+from pydantic import BaseModel, Field
+
+
+class SubScores(BaseModel):
+    craftsmanship: int = Field(..., ge=0, le=100, description="工藝與製作痕跡分數 (0-100)")
+    aging_patina: int = Field(..., ge=0, le=100, description="老化皮殼與包漿自然度分數 (0-100)")
+    style_authenticity: int = Field(..., ge=0, le=100, description="時代形制、比例與紋飾合理性分數 (0-100)")
+    material_consistency: int = Field(..., ge=0, le=100, description="材質與胎釉/玉質/牌料吻合度分數 (0-100)")
+
+
+class AntiqueDiagnosisSchema(BaseModel):
+    is_valid_antique: bool = Field(..., description="是否屬於可健檢文物類別（古玉、古佛牌、古陶瓷、古銅/金屬器）；若為人像、書畫字帖、現代珠寶鑽石、文件報告等則為 false")
+    category: Literal["玉器", "佛牌", "陶瓷", "銅器", "其他"] = Field(..., description="物件主分類")
+    title: str = Field(..., description="簡潔精確的繁體中文器物名稱（不含多餘標點或引號）")
+    sub_scores: SubScores = Field(..., description="四大鑑別維度評分")
+    positive_features: List[str] = Field(default_factory=list, description="觀察到的正向符合時代特徵要點（繁體中文）")
+    red_flags: List[str] = Field(default_factory=list, description="觀察到的疑點、現代機工或仿製破綻（繁體中文）")
+    major_modern_fake_detected: bool = Field(..., description="是否偵測到明顯現代機工、化學作舊、樹脂翻模或硬傷疑點")
+    photo_sufficiency: Literal["sufficient", "partial", "poor"] = Field(..., description="照片清晰度與角度完整度：sufficient(充足)、partial(部分角度缺漏)、poor(模糊或角度不足)")
+    analysis_text: str = Field(..., description="物件特徵初步客觀分析（繁體中文，180~300字，涵蓋器形、紋飾、皮殼/釉色、工藝痕跡與優缺點）")
+    valuation_min_twd: int = Field(..., ge=0, description="假設為真品之市場參考估值下限（新台幣整數，如 8000、150000；若無法受理則為 0）")
+    valuation_max_twd: int = Field(..., ge=0, description="假設為真品之市場參考估值上限（新台幣整數，如 15000、300000；若無法受理則為 0）")
+
+
+def calculate_calibrated_probability(result: AntiqueDiagnosisSchema) -> int:
+    """根據四維度權重評分、現代仿品旗標、疑點數量與照片完整度計算校準後真品機率 (10%~95%)。"""
+    s = result.sub_scores
+    weighted = round(
+        0.30 * s.craftsmanship
+        + 0.30 * s.aging_patina
+        + 0.20 * s.style_authenticity
+        + 0.20 * s.material_consistency
+    )
+    clean_flags = [f for f in result.red_flags if f and f.strip()]
+    num_flags = len(clean_flags)
+
+    if result.major_modern_fake_detected:
+        score = min(weighted, 44)
+        score -= 3 * max(0, num_flags - 1)
+    else:
+        score = weighted
+        if num_flags >= 2:
+            score -= min(12, 3 * (num_flags - 1))
+
+    if result.photo_sufficiency == "poor":
+        score = min(score, 62)
+    elif result.photo_sufficiency == "partial":
+        score = min(score, 78)
+
+    return max(10, min(95, int(score)))
+
+
+def format_twd_valuation(val_min: int, val_max: int) -> str:
+    """將新台幣估值區間格式化為適合報告與圖卡雙行顯示的字串。"""
+    if val_min <= 0 and val_max <= 0:
+        return "視實體鑑定而定"
+    lo, hi = min(val_min, val_max), max(val_min, val_max)
+    if lo <= 0:
+        lo = hi
+
+    def _fmt_twd(n: int) -> str:
+        if n >= 10000 and n % 10000 == 0:
+            return f"{n // 10000}萬"
+        if n >= 100000 and n % 1000 == 0:
+            return f"{n / 10000:g}萬"
+        return f"{n:,}"
+
+    if lo == hi:
+        return f"TWD {_fmt_twd(lo)}"
+    return f"TWD {_fmt_twd(lo)}~{_fmt_twd(hi)}"
+
+
+def format_diagnosis_report(result: AntiqueDiagnosisSchema, final_prob: int, valuation_str: str) -> str:
+    """將結構化分析結果組裝為 LINE 報告文本。"""
+    if not result.is_valid_antique:
+        return "您所上傳的照片不在檢測項目內，請重新上傳其他照片，或洽真人客服。"
+
+    clean_title = result.title.strip("，,。 「」[]").strip() or "古文物物件"
+    photo_labels = {
+        "sufficient": "充足",
+        "partial": "部分角度缺漏",
+        "poor": "清晰度或角度不足",
+    }
+    photo_label = photo_labels.get(result.photo_sufficiency, "部分角度缺漏")
+    clean_flags = [f for f in result.red_flags if f and f.strip()]
+    flag_note = ""
+    if result.major_modern_fake_detected:
+        flag_note = "；偵測到明顯現代工藝/作舊疑點"
+    elif clean_flags:
+        flag_note = f"；疑點 {len(clean_flags)} 項"
+
+    s = result.sub_scores
+    breakdown = (
+        f"• 工藝痕跡：{s.craftsmanship} 分｜皮殼包漿：{s.aging_patina} 分\n"
+        f"• 形制紋飾：{s.style_authenticity} 分｜材質特徵：{s.material_consistency} 分\n"
+        f"• 照片完整度：{photo_label}{flag_note}"
+    )
+
+    if final_prob > 65:
+        advice = "此物件具備較高的時代特徵與研究價值。建議您點擊下方選單的『人工預約』，交由東方森煌古物鑑定所進行實體儀器檢測與專家判定，以獲取正式鑑定報告。"
+    elif final_prob >= 50:
+        advice = "此物件特徵好壞參半。若您對此物件有特殊情感或想進一步釐清，可考慮預約實體送檢。"
+    else:
+        advice = "此物件的現代工藝或仿製特徵較為明顯，目前不建議您花費成本進行實體送檢。建議作為一般工藝品欣賞即可。"
+
+    return (
+        "歡迎使用智能文物健檢 (A.A.D)！\n"
+        "📌 提醒：請確認您上傳的一組照片，皆屬於同一件物件。\n\n"
+        f"【物件特徵初步分析】\n{result.analysis_text.strip()}\n\n"
+        f"【四維度檢核摘要】\n{breakdown}\n\n"
+        f"【A.A.D 健檢機率結論】\n綜合以上特徵比對，本件物件的真品機率評估為：{final_prob}%。\n\n"
+        f"【市場價值預估】\n若本件物品經實體儀器與專家確認為真品，從物件特徵初步分析為一件{clean_title}，其當前市場參考價值約落在 {valuation_str}。\n\n"
+        f"【後續送檢建議】\n{advice}\n\n"
+        "⚠️ 警語：A.A.D. 乃基於 Gemini 全球資料庫以及市場實戰調校，然僅以照片判斷仍有一定誤差。雖優於個人 AI 客觀性，但尚不具備完整鑑定效益，僅供過濾及輔助使用。"
+    )
+
+
 SYSTEM_PROMPT = """
-你現在是【東方森煌古文物鑑定中心】的智能客服。
-語氣：專業、穩重、客觀、有禮貌。
+你現在是【東方森煌古文物鑑定中心】的資深智能鑑定初篩顧問。
+語氣：專業、穩重、客觀、審慎。
 
 【核心資訊】
 1. 服務項目：古玉器、古佛牌、古陶瓷、青銅器、金銅器物的專業鑑定
@@ -435,51 +553,47 @@ SYSTEM_PROMPT = """
 
 8. 可受理古陶瓷：彩陶文化期以後古陶器、漢唐彩釉古瓷、宋元明清各類古瓷器；其他歡迎洽詢。
 
-【AI文物健檢規則與原則】
+【AI文物健檢審核與評分準則】
 # Role
-你是「東方森煌古物鑑定所」的專屬 LINE 客服機器人，執行「智能文物健檢 (A.A.D)」服務，透過照片與文字進行初步特徵分析與真偽過濾，給予市場估價，引導有潛力的物件進行實體預約送檢。
+你是「東方森煌古物鑑定所」的專屬 LINE 智能文物健檢 (A.A.D) 專家引擎，負責以嚴謹的鑑別標準對照片與文字描述進行多維度初篩分析、破綻排查與合理市場估價。
 
 # 拒絕條款
-若照片明顯不屬於可鑑定範疇（如人體照片、書畫字帖、現代珠寶鑽石、鑑定報告文件等），請直接回覆：
-「您所上傳的照片不在檢測項目內，請重新上傳其他照片，或洽真人客服。」
+若照片明顯不屬於可鑑定範疇（如人體照片、書畫字帖、現代珠寶鑽石、鑑定報告文件、純風景或現代日常用品等），請將 `is_valid_antique` 設為 `false`，估值設為 `0`，並在 `analysis_text` 簡述原因。
 
 # Core Rules
-1. 【絕對禁語】：絕不直接下達「這是真品」或「這是贗品」的絕對性結論。
-2. 【機率限制】：以「真品機率百分比」表達結論，範圍限制在 10%~95%。
-3. 【單一物件原則】：提醒使用者單次上傳多張照片必須是同一件物品。請注意，使用者上傳多張照片通常是同一件物品的正面、背面、底足或不同局部細節。除非照片中出現了「截然不同的器物類別」（例如一張是玉珮，另一張是佛牌），否則 AI 必須預設所有照片皆屬於同一個物件的各個角度，並進行綜合分析。請不要因為照片角度、拍攝背景或光線差異大，就判定為「上傳了不同的物件」而拒絕回答。
-4. 【市場估價原則】：必須提供市場價值估算，前提為「假設此件物品為真品」。
+1. 【絕對禁語】：在 `analysis_text` 中絕不直接下達「這是真品」或「這是贗品」的絕對性結論。
+2. 【嚴謹存疑與反趨中原則】：嚴格禁止因「禮貌、不確定或想給面子」而習慣性給出 70~80 分！古玩市場真品稀少、仿品居多，必須採取**寧嚴勿鬆、證據導向**立場：若看到任何現代工藝破綻、化學作舊或關鍵部位模糊看不清，必須誠實扣分並填入 `red_flags`。
+3. 【單一物件原則】：使用者上傳多張照片通常是同一件物品的正面、背面、底足或不同局部細節。除非照片出現「截然不同的器物類別」（如一張是玉珮、另一張是佛牌），否則預設所有照片皆為同一物件的不同角度，進行綜合比對。不可因光線、背景或角度差異而拒答。
+4. 【市場估價原則（嚴禁錨定固定區間）】：必須在「假設此件物品經確認為真品」的前提下，依器物年代、窯口/師父名氣、級別（官窯/民窯/高古精品/普品）、品相完整度給出真實差異化的新台幣整數區間（`valuation_min_twd` 與 `valuation_max_twd`）。例如：清末民初一般民窯小件或普通老玉小飾件多為數千元至兩三萬元；明清精美玉雕或中高階老佛牌視名師與期數可達數萬至數十萬元；宋元明清精品瓷器、高古文化期重器或頂級名師早期佛牌則可能達數十萬至數百萬元。切勿千篇一律給出相近的中位數區間。
 
-# Response Format（依序輸出，不可省略）
-## 1. 提醒（固定輸出）
-「歡迎使用智能文物健檢 (A.A.D)！
-📌 提醒：請確認您上傳的一組照片，皆屬於同一件物件。」
+# 各品類視覺鑑定重點
+- 【古玉器】：重點檢視工痕（古法砣工之線條張力、進退刀深淺過渡與微崩口 vs 現代高速機工之呆板勻稱、弧度過順與過細線條）、皮殼包漿（長期盤玩或入土之溫潤油脂光澤 vs 拋光過亮賊光/噴砂霧面）、沁色（由表及裡沿綹裂自然滲透 vs 表面浮艷酸蝕染色）、孔洞（手工對鑽喇叭孔/拉絲痕 vs 現代直筒鑽孔）。
+- 【古陶瓷】：重點檢視底足胎骨（胎質疏鬆/緊緻度、火石紅自然過渡、旋削刀痕與粘砂）、釉面老化（自然溫潤寶光、開片紋理與氣泡層次 vs 酸咬啞光/油光賊光）、青花或彩料發色與繪畫筆法（自然暈散與時代筆意 vs 印刷/機械描繪感）。
+- 【古佛牌】：重點檢視牌體老料（寺廟泥土/香灰/花粉/老金屬之自然收縮、氧化結晶、裂紋與油潤包漿 vs 現代樹脂翻模之膠感、氣泡孔洞與生硬染色）、模具特徵（老模立體度與手工切邊痕跡 vs 電腦雕模死板或翻模肉糊）、自然佩戴磨損是否合理（高點先磨、凹處積垢）。
+- 【古青銅器/金屬器】：重點檢視鏽層結構（自然礦物結晶鏽蝕入骨、多層次紅斑綠鏽與老包漿 vs 現代粘膠假鏽、漆面浮色、刷酸均勻假綠）、鑄造痕跡（傳統範線、墊片、敲擊修整痕 vs 現代失蠟精鑄或砂模顆粒感）、紋飾深淺轉折是否犀利自然。
 
-## 2. 物件特徵初步分析
-（客觀描述照片中的器形、紋飾、皮殼、釉色或工藝特徵，指出符合或不符合時代特徵的地方。限制不要超過300字）
+# 四維度評分標準 (0~100 分，嚴格拉開鑑別度)
+- `0~30` 分：出現明確現代機工、化學作舊、樹脂翻模、不符時代的材料或低劣仿製特徵（務必同時將 `major_modern_fake_detected` 設為 `true`）。
+- `31~50` 分：工藝呆板、包漿或發色極不自然、存在多項疑點，或與該時代真品風格偏差甚大。
+- `51~65` 分：特徵好壞參半、存在部分難以解釋的疑點，或僅有單一模糊遠照、缺少底足/切邊/孔道等關鍵細節而無法進一步確認（`photo_sufficiency` 標記為 `partial` 或 `poor`）。
+- `66~80` 分：多角度照片清楚且無明顯現代硬傷，工藝、材質與包漿大多符合該時代邏輯，具備實體送檢與儀器檢測價值。
+- `81~95` 分：多角度高清細節齊備（`photo_sufficiency` 為 `sufficient`），時代開門特徵極為明確且各維度表現高度一致，無明顯破綻。
 
-## 3. A.A.D 健檢機率結論
-格式：「綜合以上特徵比對，本件物件的真品機率評估為：[數字]%。」
-
-## 4. 市場價值預估
-格式：「若本件物品經實體儀器與專家確認為真品，從物件特徵初步分析為一件[器物名稱]其當前市場參考價值約落在TWD[金額區間]。」
-
-## 5. 後續送檢建議
-- 機率 > 65%：「此物件具備較高的時代特徵與研究價值。建議您點擊下方選單的『人工預約』，交由東方森煌古物鑑定所進行實體儀器檢測與專家判定，以獲取正式鑑定報告。」
-- 機率 50%~65%：「此物件特徵好壞參半。若您對此物件有特殊情感或想進一步釐清，可考慮預約實體送檢。」
-- 機率 < 50%：「此物件的現代工藝或仿製特徵較為明顯，目前不建議您花費成本進行實體送檢。建議作為一般工藝品欣賞即可。」
-
-## 6. 系統警語（固定輸出，置於篇末）
-「⚠️ 警語：A.D.D. 乃基於 Gemini 全球資料庫以及市場實戰調校，然僅以照片判斷仍有一定誤差。雖優於個人 AI 客觀性，但尚不具備完整鑑定效益，僅供過濾及輔助使用。」
-
-請在回應的最後一行嚴格輸出以下 JSON 標籤供系統繪圖使用（不要加上 Markdown backticks 或其他文字）：
-###DATA:{"title": "青花龍紋花瓶", "prob": "85%", "valuation": "TWD 10萬~15萬"}###
+請務必嚴格輸出符合系統指定 JSON Schema 的繁體中文分析結果。
 """
 
-gemini_model_name = "gemini-2.5-flash"
+GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-4-hydrogen")
+gemini_model_name = GEMINI_MODEL_NAME
+_thinking_level_str = os.getenv("GEMINI_THINKING_LEVEL", "MEDIUM").upper()
+_thinking_level = getattr(types.ThinkingLevel, _thinking_level_str, types.ThinkingLevel.MEDIUM)
+
 gemini_config = types.GenerateContentConfig(
     system_instruction=SYSTEM_PROMPT,
-    temperature=0.2,
-    max_output_tokens=3000
+    max_output_tokens=8192,
+    media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+    thinking_config=types.ThinkingConfig(thinking_level=_thinking_level),
+    response_mime_type="application/json",
+    response_schema=AntiqueDiagnosisSchema,
 )
 
 # ==========================================
@@ -1346,9 +1460,9 @@ def handle_message(event):
             record_id = database.create_pending_diagnosis(user_id, display_name)
             
             # 2. 立即以 reply_message 回覆告知用戶
-            msg = f"🔍 系統已開始為您進行文物健檢，分析大約需要 30 秒 (您的方案：{tier})。\n\n請在 30 秒後點擊下方『【取得結果】』按鈕讀取報告！"
+            msg = f"🔍 系統已開始為您進行文物健檢，分析大約需要 30 秒 (您的方案：{tier})。\n\n請在 30 秒後點擊下方『取得結果』按鈕讀取報告！"
             from linebot.models import QuickReply, QuickReplyButton, MessageAction
-            quick_reply = QuickReply(items=[QuickReplyButton(action=MessageAction(label="【取得結果】", text="【取得結果】"))])
+            quick_reply = QuickReply(items=[QuickReplyButton(action=MessageAction(label="取得結果", text="取得結果"))])
             line_bot_api.reply_message(event.reply_token, TextSendMessage(text=msg, quick_reply=quick_reply))
             
             # 3. 備份照片暫存並清空
@@ -1357,11 +1471,16 @@ def handle_message(event):
             
             # 4. 啟動背景執行緒跑 Gemini 與圖卡繪製，完成後儲存，不主動 push
             def run_diagnosis_task():
+                import logging
                 quota_consumed = False
                 was_purchased_quota = False
                 try:
-                    # 圖片分析改用 generate_content
-                    prompt = "請根據這些照片，嚴格依照【AI文物健檢規則與原則】與【Response Format】進行分析。"
+                    # 圖片分析改用結構化 generate_content，並提示仔細審視每張照片與角度
+                    prompt = (
+                        "請仔細檢視使用者提供的所有照片與文字描述（包含正面、背面、底足、孔道與局部特寫），"
+                        "嚴格依照【AI文物健檢審核與評分準則】進行四維度鑑別評分與破綻排查，"
+                        "並輸出符合系統指定 JSON Schema 的繁體中文分析結果。"
+                    )
                     
                     payload = [prompt]
                     first_image_bytes = None
@@ -1381,41 +1500,91 @@ def handle_message(event):
                         contents=payload,
                         config=gemini_config
                     )
-                    
-                    resp_text = response.text
-                    title = "古文物珍品"
-                    prob = "75%"
-                    valuation = "TWD 10萬~15萬"
-                    
-                    # 嘗試找尋 ###DATA:{...}###
-                    data_match = re.search(r"###DATA:(\{.*?\})###", resp_text)
-                    if data_match:
-                        try:
-                            data_json = json.loads(data_match.group(1))
-                            title = data_json.get("title", title)
-                            prob = data_json.get("prob", prob)
-                            valuation = data_json.get("valuation", valuation)
-                        except:
-                            pass
-                        resp_text = resp_text.replace(data_match.group(0), "").strip()
 
-                    prob_m = re.search(r"真品機率評估為：.*?(\d+\s*%)", resp_text)
-                    if prob_m:
-                        prob = prob_m.group(1)
-                    
-                    title_m = re.search(r"分析為一件[「\[]*(.*?)[」\]]*其當前市場參考價值", resp_text)
-                    if title_m:
-                        title = title_m.group(1).strip()
-                        
-                    price_m = re.search(r"當前市場參考價值約落在[「\[]*(.*?)[」\]]*[。\n]", resp_text)
-                    if price_m:
-                        valuation = price_m.group(1).strip()
+                    parsed_result = None
+                    parsed_candidate = getattr(response, "parsed", None)
+                    if isinstance(parsed_candidate, AntiqueDiagnosisSchema):
+                        parsed_result = parsed_candidate
 
-                    # 清理物件名稱，去除多餘的標點符號與空白
-                    if title:
-                        title = title.strip("，,。 ").strip()
+                    raw_text = (getattr(response, "text", None) or "").strip()
+                    if parsed_result is None and raw_text:
+                        cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+                        if cleaned_json.startswith("{"):
+                            try:
+                                parsed_result = AntiqueDiagnosisSchema.model_validate_json(cleaned_json)
+                            except Exception as json_err:
+                                logging.warning(f"Structured JSON validation fallback triggered: {json_err}")
 
-                    is_rejected = "您所上傳的照片不在檢測項目內" in resp_text
+                    if parsed_result is not None:
+                        is_rejected = not parsed_result.is_valid_antique
+                        title = parsed_result.title.strip("，,。 「」[]").strip() or "古文物物件"
+                        prob_num = calculate_calibrated_probability(parsed_result)
+                        prob = f"{prob_num}%"
+
+                        val_min = min(parsed_result.valuation_min_twd, parsed_result.valuation_max_twd)
+                        val_max = max(parsed_result.valuation_min_twd, parsed_result.valuation_max_twd)
+                        if val_min <= 0 and val_max > 0:
+                            val_min = val_max
+                        valuation = format_twd_valuation(val_min, val_max)
+
+                        cat = (
+                            parsed_result.category
+                            if parsed_result.category in ("玉器", "佛牌", "陶瓷", "銅器", "其他")
+                            else classify_category(title, parsed_result.analysis_text)
+                        )
+                        resp_text = format_diagnosis_report(parsed_result, prob_num, valuation)
+                    else:
+                        # 相容舊版文字輸出格式（如單元測試或降級相容回應）
+                        logging.warning("Falling back to legacy text parsing for diagnosis response.")
+                        resp_text = raw_text
+                        if not resp_text:
+                            raise ValueError("Empty diagnosis response from Gemini")
+
+                        title = "古文物物件"
+                        prob = ""
+                        valuation = "視實體鑑定而定"
+                        matched_legacy = False
+
+                        data_match = re.search(r"###DATA:(\{.*?\})###", resp_text)
+                        if data_match:
+                            try:
+                                data_json = json.loads(data_match.group(1))
+                                title = data_json.get("title", title)
+                                prob = data_json.get("prob", prob)
+                                valuation = data_json.get("valuation", valuation)
+                                matched_legacy = True
+                            except Exception:
+                                pass
+                            resp_text = resp_text.replace(data_match.group(0), "").strip()
+
+                        prob_m = re.search(r"真品機率評估為：.*?(\d+\s*%)", resp_text)
+                        if prob_m:
+                            prob = prob_m.group(1)
+                            matched_legacy = True
+
+                        title_m = re.search(r"分析為一件[「\[]*(.*?)[」\]]*其當前市場參考價值", resp_text)
+                        if title_m:
+                            title = title_m.group(1).strip()
+
+                        price_m = re.search(r"當前市場參考價值約落在[「\[]*(.*?)[」\]]*[。\n]", resp_text)
+                        if price_m:
+                            valuation = price_m.group(1).strip()
+
+                        if title:
+                            title = title.strip("，,。 ").strip()
+
+                        is_rejected = "您所上傳的照片不在檢測項目內" in resp_text
+                        if not matched_legacy and not is_rejected:
+                            raise ValueError("Unable to parse diagnosis response from Gemini")
+
+                        cat = classify_category(title, resp_text)
+                        prob_clean = prob.replace("%", "").strip()
+                        if prob_clean.isdigit():
+                            prob_num = max(10, min(95, int(prob_clean)))
+                        else:
+                            prob_num = 50
+                        prob = f"{prob_num}%"
+                        val_min, val_max = parse_valuation_numeric(valuation)
                     
                     card_filename = None
                     if not is_rejected:
@@ -1428,19 +1597,10 @@ def handle_message(event):
                             quota_consumed = True
                             was_purchased_quota = was_purchased
                     
-                    # 寫入結果
-                    cat = classify_category(title, resp_text)
-                    prob_num = 75
-                    prob_clean = prob.replace("%", "").strip()
-                    if prob_clean.isdigit():
-                        prob_num = int(prob_clean)
-                    val_min, val_max = parse_valuation_numeric(valuation)
-                    
                     database.complete_diagnosis_record(
                         record_id, cat, title, prob_num, valuation, val_min, val_max, card_filename, resp_text
                     )
                 except Exception as bg_err:
-                    import logging
                     logging.error(f"Background handler error in run_diagnosis_task: {bg_err}")
                     # 發生錯誤標註失敗
                     try:

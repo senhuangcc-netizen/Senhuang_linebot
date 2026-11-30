@@ -3,9 +3,9 @@
 [![Python Version](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
 [![Framework](https://img.shields.io/badge/framework-Flask-lightgrey.svg)](https://flask.palletsprojects.com/)
 [![LINE Bot](https://img.shields.io/badge/LINE-Messaging%20API-green.svg)](https://developers.line.biz/)
-[![AI Engine](https://img.shields.io/badge/AI-Gemini%202.5%20Flash-orange.svg)](https://deepmind.google/technologies/gemini/)
+[![AI Engine](https://img.shields.io/badge/AI-Gemini%204%20Hydrogen-orange.svg)](https://deepmind.google/technologies/gemini/)
 
-「東方森煌 A.A.D 智能文物健檢」是一款專為古玩與文物愛好者設計的 LINE 智慧客服機器人。結合 **Google Gemini 2.5 Flash** 的強大視覺與文本分析能力，使用者只需上傳文物照片，即可獲得即時的初步特徵分析、真品機率估算、市場價值預估，並能自動生成極具未來科技感的 **Cyberpunk 風格診斷圖卡**。
+「東方森煌 A.A.D 智能文物健檢」是一款專為古玩與文物愛好者設計的 LINE 智慧客服機器人。結合 **Google Gemini 4 Hydrogen** 的高解析度視覺與推理分析能力，使用者只需上傳文物照片，即可獲得四維度專業初篩評分、校準真品機率估算、市場價值預估，並能自動生成極具未來科技感的 **Cyberpunk 風格診斷圖卡**。
 
 此外，系統無縫整合了**藍新金流 (NewebPay)** 的單筆購買與定期定額訂閱功能（以及**綠界科技 ECPay** 備用金流），並搭配 **PostgreSQL** 進行完整的會員方案配額控管與跨月重置邏輯。
 
@@ -16,7 +16,7 @@
 1. **🤖 A.A.D 智能文物健檢 (AI 模式)**
    - **範疇識別**：支援古玉器（清中期以前）、古佛牌（佛曆2525以前）、古陶瓷、古青銅器與金屬器物。非範疇內物件（如現代珠寶、人像、字畫）會自動攔截。
    - **多角度分析**：引導用戶上傳同一物件的多張細節照片（皮殼、釉色、紋飾、工藝特徵），進行不超過 300 字的客觀分析。
-   - **機率性結論**：嚴格遵守不直接判定絕對真偽的原則，輸出 **25% ~ 95%** 的真品機率評估。
+   - **機率性結論**：嚴格遵守不直接判定絕對真偽的原則，透過工藝、皮殼、形制、材質四維度加權與疑點扣分機制，輸出 **10% ~ 95%** 的校準真品機率評估。
    - **市場估值**：在「假設為真品」的前提下，給出客觀的台幣（TWD）市場價值區間。
    - **送檢建議**：依機率高低給予不同的實體送檢建議（高機率引導送檢，低機率建議作工藝品欣賞）。
 
@@ -47,7 +47,7 @@
 
 - **後端框架**：Python / Flask
 - **LINE 整合**：LINE Bot SDK (v1)
-- **AI 核心**：Google Generative AI (Gemini 2.5 Flash / `gemini-2.5-flash`)
+- **AI 核心**：Google Generative AI (Gemini 4 Hydrogen / `gemini-4-hydrogen`，支援結構化 JSON 輸出、高解析度讀圖與可調推理深度)
 - **資料庫**：PostgreSQL (使用 `psycopg2-binary` 進行連線)
 - **影像處理**：Pillow (PIL) — 用於科技感圖卡繪製與字體渲染
 - **加密演算法**：PyCryptodome (AES 加密)
@@ -130,6 +130,9 @@ Senhuang_linebot/
    
    # Gemini API 設定
    GEMINI_API_KEY=你的_GEMINI_API_KEY
+   # 選填：預設為 gemini-4-hydrogen 與 MEDIUM
+   GEMINI_MODEL_NAME=gemini-4-hydrogen
+   GEMINI_THINKING_LEVEL=MEDIUM
    
    # PostgreSQL 連線字串 (本地測試可填入本地 DB 或是 Railway 外部連線網址)
    DATABASE_URL=postgresql://postgres:密碼@主機:埠號/資料庫名稱
@@ -191,9 +194,7 @@ Senhuang_linebot/
 ## ⚠️ 聲明與注意事項
 
 1. **AI 健檢侷限性**：A.A.D. 服務是基於 Gemini 大型語言模型及預設提示詞（System Prompt）進行的表面圖像比對，不具備光譜儀、熱釋光或碳14等科學儀器檢測效力，健檢結果**僅供參考**。
-2. **文字格式規範**：Gemini 在回覆健檢結果時，最後一行必須嚴格輸出 JSON 格式的標籤：
-   `###DATA:{"title": "古物名稱", "prob": "85%", "valuation": "TWD 區間"}###`
-   這是系統繪製科幻圖卡時的關鍵資料來源，請勿隨意修改 `app.py` 中的 `SYSTEM_PROMPT` 結構。
+2. **結構化評分規範**：Gemini 回覆健檢結果時透過 `AntiqueDiagnosisSchema`（JSON Schema）輸出四維度分數、正負向特徵與新台幣估值區間，再由後端計算校準機率、組裝報告並繪製科幻圖卡。
 3. **金鑰安全性**：請妥善保管藍新與綠界的 `HASH_KEY` 與 `HASH_IV`，切勿將其提交至公開的 Git 倉庫。
 
 ---
