@@ -3,9 +3,9 @@ import io
 import json
 import uuid
 import threading
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import urllib.request
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 # 字型設定 (優先使用專案內建 static/NotoSansTC-Bold.otf，若遺失或損毀則安全重試並原子寫入)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -128,13 +128,14 @@ def draw_sci_fi_panel(draw, width, height, fill_color, border_color, outer_width
     draw.line([(0, mid_y), (lx, mid_y)], fill=(0, 200, 255, 60), width=2)
     draw.line([(rx, mid_y), (width, mid_y)], fill=(0, 200, 255, 60), width=2)
 
-def generate_ig_card(user_id, title, prob, valuation, image_bytes, output_dir="cards", user_name="VIP 藏家"):
+def generate_ig_card(user_id, title, prob, valuation, image_bytes, output_dir=None, user_name="VIP 藏家"):
     """
     依據用戶設計圖樣板，動態生成極具未來科技感的 A.A.D 文物健檢圖卡
     全新版：照片置中於上方，所有文字資訊清楚排列於下方，確保無重疊
     """
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
+    if not output_dir:
+        output_dir = os.getenv("CARDS_DIR", "cards")
+    os.makedirs(output_dir, exist_ok=True)
 
     width, height = 800, 1160
     base_img = Image.new("RGBA", (width, height), (5, 11, 26, 255))
@@ -186,7 +187,7 @@ def generate_ig_card(user_id, title, prob, valuation, image_bytes, output_dir="c
 
     try:
         if image_bytes:
-            user_photo = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+            user_photo = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGBA")
         else:
             user_photo = Image.new("RGBA", (circle_size, circle_size), (40, 40, 40, 255))
 
@@ -233,8 +234,9 @@ def generate_ig_card(user_id, title, prob, valuation, image_bytes, output_dir="c
     # === 區塊 5：底部三欄 (日期 | 箭頭 | 估值) ===
     btm_y = sep2_y + 22
 
-    # 左：日期
-    date_str = datetime.now().strftime("%Y-%m-%d")
+    # 左：日期 (台灣時間 UTC+8)
+    tz_tw = timezone(timedelta(hours=8))
+    date_str = datetime.now(tz_tw).strftime("%Y-%m-%d")
     draw.text((120, btm_y), date_str, font=font_md, fill=(255, 255, 255, 255))
     draw.text((120, btm_y + 40), "Ai Antique Diagnosis", font=font_sm, fill=(110, 160, 160, 255))
 

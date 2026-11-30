@@ -204,6 +204,10 @@ class TestDiagnosisCalibration(unittest.TestCase):
         self.assertEqual(call_args[6], 28000)
         self.assertEqual(call_args[7], "card_123.png")
         self.assertIn("真品機率評估為：37%", call_args[8])
+        details_kw = mock_db.complete_diagnosis_record.call_args[1].get("details_json")
+        self.assertIsInstance(details_kw, dict)
+        self.assertEqual(details_kw["sub_scores"]["craftsmanship"], 40)
+        self.assertEqual(details_kw["model_name"], "gemini-4-hydrogen")
 
     @patch("app.database")
     @patch("app.client")
@@ -365,7 +369,12 @@ class TestDiagnosisCalibration(unittest.TestCase):
         qr_items = sent_messages[1].quick_reply.items
         self.assertEqual([i.action.label for i in qr_items], ["立即前往官方預約", "查看預約流程與地址", "補拍／再測一件"])
         self.assertIsInstance(qr_items[0].action, URIAction)
-        self.assertEqual(qr_items[0].action.uri, "https://line.me/R/ti/p/@640aodur")
+        from urllib.parse import unquote
+        self.assertTrue(qr_items[0].action.uri.startswith("https://line.me/R/oaMessage/%40640aodur/?"))
+        decoded_uri_body = unquote(qr_items[0].action.uri.split("/?", 1)[1])
+        self.assertIn("宋代青瓷盤", decoded_uri_body)
+        self.assertIn("58%", decoded_uri_body)
+        self.assertIn("TWD 15萬~30萬", decoded_uri_body)
         self.assertIsInstance(qr_items[1].action, MessageAction)
         self.assertEqual(qr_items[1].action.text, "人工預約")
 

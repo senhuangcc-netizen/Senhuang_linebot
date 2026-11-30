@@ -1,18 +1,20 @@
 import os
 import sys
+import io
+import time
+import secrets
+from urllib.parse import quote
 
-# 修正中文路徑導致的 SSL 憑證抓取失敗問題
+# 修正中文路徑導致的 SSL 憑證設定問題（維持標準憑證驗證）
 try:
     import certifi
-    import ssl
-    os.environ['SSL_CERT_FILE'] = certifi.where()
-    os.environ['REQUESTS_CA_BUNDLE'] = certifi.where()
-    # 強制重啟全域 SSL 環境，避免舊路徑快取
-    ssl._create_default_https_context = ssl._create_unverified_context
+    os.environ.setdefault('SSL_CERT_FILE', certifi.where())
+    os.environ.setdefault('REQUESTS_CA_BUNDLE', certifi.where())
 except Exception:
     pass
 
 from flask import Flask, request, abort, send_from_directory, session, redirect, url_for, render_template_string, jsonify, Response
+from markupsafe import escape
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError
 from linebot.models import (
@@ -362,11 +364,12 @@ def parse_valuation_numeric(val_str):
         print(f"Error parsing numeric valuation: {e}")
     return val_min, val_max
 
-app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "senhuang_secret_key_129847192847")
-
 from dotenv import load_dotenv
 load_dotenv()
+
+app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+CARDS_DIR = os.getenv("CARDS_DIR", "cards")
 
 # ==========================================
 # 1. 設定區 (請填入你的 Key)
@@ -390,9 +393,77 @@ database.init_db()
 
 # 記錄 Gemini 的對話歷史物件 (短暫對話暫存，維持在記憶體)
 chat_sessions = {}
-# 暫存用戶上傳的照片 (防呆機制，短暫資料)
+# 暫存用戶上傳的照片與時間戳記 (防呆機制，含過期 TTL 清理)
 user_images = {}
+user_image_timestamps = {}
+STAGING_TTL_SECONDS = int(os.getenv("STAGING_TTL_SECONDS", "1800"))
 MONTHLY_LIMIT = 8
+
+
+def cleanup_expired_staging(now_ts=None):
+    """清除超過 TTL 未送出健檢的暫存照片與文字，避免記憶體長期累積。"""
+    now_val = time.time() if now_ts is None else now_ts
+    expired_users = [
+        uid for uid, ts in list(user_image_timestamps.items())
+        if (now_val - ts) > STAGING_TTL_SECONDS
+    ]
+    for uid in expired_users:
+        user_images.pop(uid, None)
+        user_image_timestamps.pop(uid, None)
+
+
+def stage_user_item(user_id, item):
+    """安全存入一筆暫存照片或說明，並更新過期時間。"""
+    cleanup_expired_staging()
+    if user_id not in user_images:
+        user_images[user_id] = []
+    user_images[user_id].append(item)
+    user_image_timestamps[user_id] = time.time()
+
+
+def clear_user_staging(user_id):
+    """清空指定用戶的暫存資料與時間戳記。"""
+    user_images[user_id] = []
+    user_image_timestamps.pop(user_id, None)
+
+
+def abort_staging_if_active(user_id, messages):
+    """若用戶尚有未送出的暫存資料，協助清空並附上提醒訊息。"""
+    if user_id in user_images and len(user_images[user_id]) > 0:
+        clear_user_staging(user_id)
+        messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程（未扣除額度）。"))
+
+
+def optimize_image_for_ai(image_bytes: bytes, max_dim: int = 1600, quality: int = 88) -> bytes:
+    """依 EXIF 自動轉正並將過大原圖等比壓縮至 max_dim 以內，節省記憶體與 Gemini 讀圖耗時。"""
+    if not image_bytes:
+        return image_bytes
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            transposed = ImageOps.exif_transpose(img)
+            if transposed.mode in ("RGBA", "LA", "P"):
+                transposed = transposed.convert("RGB")
+            elif transposed.mode != "RGB":
+                transposed = transposed.convert("RGB")
+            if max(transposed.size) > max_dim:
+                transposed.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            transposed.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return image_bytes
+
+
+def get_public_host_url() -> str:
+    """取得對外完整 HTTPS 網址，供圖卡與金流回傳使用。"""
+    railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+    if railway_domain:
+        return f"https://{railway_domain}"
+    from flask import has_request_context
+    if has_request_context():
+        return request.host_url.rstrip("/")
+    return "http://localhost:8080"
 
 # ==========================================
 # 3. Gemini 模型設定 (東方森煌專屬人設與結構化評分)
@@ -559,15 +630,33 @@ def build_quota_and_discount_suffix(user_state: dict) -> str:
     )
 
 
-def build_result_quick_reply(probability: int, is_rejected: bool = False):
+def build_booking_prefill_url(title=None, prob=None, valuation=None) -> str:
+    """建立帶有物件評估資訊預填的官方 LINE (@640aodur) 預約連結。"""
+    if title:
+        clean_title = str(title).strip("，,。 「」[]").strip() or "古文物"
+        prob_str = f"{prob}%" if prob is not None else "待確認"
+        val_str = valuation or "待評估"
+        prefill = (
+            "您好，我想預約實體鑑定：\n"
+            f"• 物件名稱：{clean_title}\n"
+            f"• A.A.D 初篩機率：{prob_str}\n"
+            f"• 系統參考估值：{val_str}\n"
+            "請協助安排送檢事宜，謝謝！"
+        )
+        return f"https://line.me/R/oaMessage/%40640aodur/?{quote(prefill, safe='')}"
+    return "https://line.me/R/ti/p/@640aodur"
+
+
+def build_result_quick_reply(probability: int, is_rejected: bool = False, title=None, valuation=None):
     """根據健檢機率組裝報告末端的預約或續測 QuickReply 按鈕。"""
     if is_rejected:
         return None
     from linebot.models import QuickReply, QuickReplyButton, MessageAction, URIAction
 
     if probability >= 50:
+        booking_uri = build_booking_prefill_url(title=title, prob=probability, valuation=valuation)
         return QuickReply(items=[
-            QuickReplyButton(action=URIAction(label="立即前往官方預約", uri="https://line.me/R/ti/p/@640aodur")),
+            QuickReplyButton(action=URIAction(label="立即前往官方預約", uri=booking_uri)),
             QuickReplyButton(action=MessageAction(label="查看預約流程與地址", text="人工預約")),
             QuickReplyButton(action=MessageAction(label="補拍／再測一件", text="AI文物健檢")),
         ])
@@ -575,6 +664,104 @@ def build_result_quick_reply(probability: int, is_rejected: bool = False):
         QuickReplyButton(action=MessageAction(label="再測其他文物", text="AI文物健檢")),
         QuickReplyButton(action=MessageAction(label="仍有疑問洽專人", text="人工預約")),
     ])
+
+
+def get_history_carousel_flex(records, host_url):
+    """將最近最多 5 筆健檢紀錄組裝為 LINE Flex Carousel 卡片。"""
+    from linebot.models import URIAction, MessageAction, ButtonComponent
+
+    bubbles = []
+    for rec in records[:5]:
+        title = str(rec.get("title") or "古文物物件").strip("，,。 「」[]").strip()
+        category = rec.get("category") or "其他"
+        prob = rec.get("probability")
+        prob_num = int(prob) if prob is not None else 0
+        valuation = rec.get("valuation_text") or "視實體鑑定而定"
+        date_str = str(rec.get("formatted_date") or "")[:16]
+        card_filename = rec.get("card_filename")
+
+        prob_color = "#10b981" if prob_num >= 65 else ("#f59e0b" if prob_num >= 50 else "#f43f5e")
+        body_contents = [
+            TextComponent(text=f"{category}｜{date_str}", size="xs", color="#94a3b8"),
+            TextComponent(text=title, weight="bold", size="lg", color="#ffffff", wrap=True, margin="sm"),
+            SeparatorComponent(margin="md", color="#334155"),
+            BoxComponent(
+                layout="baseline",
+                margin="md",
+                contents=[
+                    TextComponent(text="真品機率", size="sm", color="#cbd5e1", flex=2),
+                    TextComponent(text=f"{prob_num}%", size="xl", weight="bold", color=prob_color, align="end", flex=2),
+                ],
+            ),
+            BoxComponent(
+                layout="baseline",
+                margin="sm",
+                contents=[
+                    TextComponent(text="參考估值", size="xs", color="#94a3b8", flex=2),
+                    TextComponent(text=valuation, size="sm", weight="bold", color="#38bdf8", align="end", flex=4, wrap=True),
+                ],
+            ),
+        ]
+
+        details = rec.get("details_json")
+        if isinstance(details, str):
+            try:
+                details = json.loads(details)
+            except Exception:
+                details = None
+        if isinstance(details, dict) and isinstance(details.get("sub_scores"), dict):
+            ss = details["sub_scores"]
+            body_contents.append(
+                TextComponent(
+                    text=f"工 {ss.get('craftsmanship', '-')} / 皮 {ss.get('aging_patina', '-')} / 形 {ss.get('style_authenticity', '-')} / 材 {ss.get('material_consistency', '-')}",
+                    size="xxs",
+                    color="#64748b",
+                    margin="md",
+                    wrap=True,
+                )
+            )
+
+        footer_buttons = []
+        if prob_num >= 50:
+            footer_buttons.append(
+                ButtonComponent(
+                    style="primary",
+                    color="#c5a880",
+                    action=URIAction(
+                        label="預約此件實體鑑定",
+                        uri=build_booking_prefill_url(title=title, prob=prob_num, valuation=valuation),
+                    ),
+                )
+            )
+        else:
+            footer_buttons.append(
+                ButtonComponent(
+                    style="secondary",
+                    action=MessageAction(label="再測其他文物", text="AI文物健檢"),
+                )
+            )
+
+        if card_filename:
+            footer_buttons.append(
+                ButtonComponent(
+                    style="link",
+                    color="#38bdf8",
+                    action=URIAction(label="查看完整診斷圖卡", uri=f"{host_url}/cards/{card_filename}"),
+                )
+            )
+
+        bubbles.append(
+            BubbleContainer(
+                styles={
+                    "body": {"background_color": "#0f172a"},
+                    "footer": {"background_color": "#0f172a"},
+                },
+                body=BoxComponent(layout="vertical", padding_all="lg", contents=body_contents),
+                footer=BoxComponent(layout="vertical", spacing="sm", padding_all="md", contents=footer_buttons),
+            )
+        )
+
+    return FlexSendMessage(alt_text="東方森煌 A.A.D 歷史健檢紀錄", contents=CarouselContainer(contents=bubbles))
 
 
 SYSTEM_PROMPT = """
@@ -708,7 +895,13 @@ def payment_success():
 
 @app.route("/cards/<filename>")
 def serve_card(filename):
-    return send_from_directory("cards", filename)
+    primary_path = os.path.join(CARDS_DIR, filename)
+    if os.path.isfile(primary_path):
+        return send_from_directory(CARDS_DIR, filename)
+    fallback_path = os.path.join("cards", filename)
+    if os.path.abspath(CARDS_DIR) != os.path.abspath("cards") and os.path.isfile(fallback_path):
+        return send_from_directory("cards", filename)
+    abort(404)
 
 @app.route("/static/<filename>")
 def serve_static(filename):
@@ -999,32 +1192,63 @@ def newebpay_return():
         or data.get("MerOrderNo")
     )
     if status == "SUCCESS":
-        # 從資料庫抓回對應的 user_id 和 plan_id
+        clean_order_id = order_id.split("_")[0] if (order_id and "_" in order_id) else order_id
+        trade_no = result.get("TradeNo") or data.get("TradeNo")
+        paid_amt_raw = result.get("Amt", 100)
+
+        # 從資料庫抓回對應的 user_id、plan_id 與既有狀態
         order_info = database.get_payment_order(order_id)
-        
+
+        # 冪等防呆 1：單次訂單若早已標記為 SUCCESS，直接回傳 OK 不重複加點
+        if order_info and order_info.get("status") == "SUCCESS":
+            app.logger.info(f"[NewebPay Return] Duplicate SUCCESS ignored for already completed order {clean_order_id}")
+            return "OK"
+
         user_id = None
         plan_id = None
         if order_info:
             user_id = order_info['user_id']
             plan_id = order_info['plan_id']
-        
+
         if user_id and plan_id:
-            if plan_id == "point10":
-                paid_amount = int(result.get("Amt", 100))
-                qty = paid_amount // 100
-                added_quota = qty * 10
-                database.add_purchased_quota(user_id, added_quota)
-                msg_text = f"🎉 [藍新支付] 感謝購買！您的 {added_quota} 次額度已入帳 (永久有效)。"
-            elif plan_id == "basic_single":
-                database.update_subscription(user_id, "BASIC")
-                msg_text = "🎉 [藍新支付] 感謝訂閱！升級為「小資玩家」年約定期定額方案，本月已開通 15 次智能健檢！"
-            elif plan_id == "advanced_single":
-                database.update_subscription(user_id, "ADVANCED")
-                msg_text = "🎉 [藍新支付] 感謝訂閱！升級為「進階藏家」年約定期定額方案，本月已開通 100 次智能健檢！"
-            elif plan_id == "business_single":
-                database.update_subscription(user_id, "BUSINESS")
-                msg_text = "🎉 [藍新支付] 感謝訂閱！升級為「商務旗艦」年約定期定額方案，本月已開通 1000 次智能健檢！"
-            
+            tx_key = f"newebpay_mpg:{clean_order_id or trade_no}"
+            claimed = database.claim_payment_transaction(
+                tx_key, clean_order_id, user_id, "NEWEBPAY_MPG",
+                plan_id=plan_id, trade_no=trade_no, amount=paid_amt_raw
+            )
+            if claimed is False:
+                app.logger.info(f"[NewebPay Return] Idempotent guard skipped duplicate tx {tx_key}")
+                return "OK"
+
+            try:
+                if plan_id == "point10":
+                    paid_amount = int(paid_amt_raw)
+                    qty = paid_amount // 100
+                    added_quota = qty * 10
+                    database.add_purchased_quota(user_id, added_quota)
+                    msg_text = f"🎉 [藍新支付] 感謝購買！您的 {added_quota} 次額度已入帳 (永久有效)。"
+                elif plan_id == "basic_single":
+                    database.update_subscription(user_id, "BASIC")
+                    msg_text = "🎉 [藍新支付] 感謝訂閱！升級為「小資玩家」定期定額方案，本月已開通 8 次智能健檢！"
+                elif plan_id == "advanced_single":
+                    database.update_subscription(user_id, "ADVANCED")
+                    msg_text = "🎉 [藍新支付] 感謝訂閱！升級為「進階藏家」定期定額方案，本月已開通 50 次智能健檢！"
+                elif plan_id == "business_single":
+                    database.update_subscription(user_id, "BUSINESS")
+                    msg_text = "🎉 [藍新支付] 感謝訂閱！升級為「商務旗艦」定期定額方案，本月已開通 150 次智能健檢！"
+
+                # 標記訂單為支付成功，並記錄交易資訊
+                database.update_payment_order_status(
+                    order_id,
+                    'SUCCESS',
+                    trade_no=trade_no,
+                    pay_time=result.get("PayTime"),
+                    amount=result.get("Amt")
+                )
+            except Exception:
+                database.release_payment_transaction(tx_key)
+                raise
+
             # 取得最新額度資訊
             from datetime import datetime, timezone, timedelta
             tz_tw = timezone(timedelta(hours=8))
@@ -1035,23 +1259,22 @@ def newebpay_return():
             usage = int(user_state.get('usage', 0))
             purchased = int(user_state.get('purchased', 0))
             tier = user_state.get('tier', 'FREE')
-            
+
             rem_free = max(0, free_limit - usage)
             msg_text += f"\n\n---\n📊 目前最新額度狀態：\n⭐ 會員方案：{tier}\n🎁 當月方案額度剩餘：{rem_free} 次\n🪙 終身可用儲值點數：{purchased} 點"
-            
+
             try:
                 line_bot_api.push_message(user_id, TextSendMessage(text=msg_text))
             except Exception as e:
                 app.logger.error(f"Push message failed: {e}")
-        
-        # 標記訂單為支付成功，並記錄交易資訊
-        database.update_payment_order_status(
-            order_id, 
-            'SUCCESS', 
-            trade_no=result.get("TradeNo"), 
-            pay_time=result.get("PayTime"), 
-            amount=result.get("Amt")
-        )
+        else:
+            database.update_payment_order_status(
+                order_id,
+                'SUCCESS',
+                trade_no=trade_no,
+                pay_time=result.get("PayTime"),
+                amount=result.get("Amt")
+            )
     else:
         # 標記訂單為交易失敗
         database.update_payment_order_status(
@@ -1092,39 +1315,69 @@ def newebpay_period_return():
         or data.get("MerOrderNo")
     )
     if status == "SUCCESS":
+        clean_order_id = order_id.split("_")[0] if (order_id and "_" in order_id) else order_id
+        auth_time = result.get("AuthTime") or data.get("AuthTime")
+        auth_amt = result.get("AuthAmt") or data.get("AuthAmt") or result.get("Amt")
+        trade_no = result.get("TradeNo") or data.get("TradeNo")
+        ext_day = result.get("Extday") or data.get("Extday")
+
         # 從資料庫抓回對應的 user_id 和 plan_id
         order_info = database.get_payment_order(order_id)
-        
+
         user_id = None
         plan_id = None
         if order_info:
             user_id = order_info['user_id']
             plan_id = order_info['plan_id']
-            
+
         if user_id and plan_id:
-            ext_day = result.get("Extday") or data.get("Extday")
-            
+            # 定期定額：以 (order_id + trade_no) 為冪等鎖，擋掉同筆重送、同時允許次月新 TradeNo 自動續訂扣款
+            tx_key = (
+                f"newebpay_period:{clean_order_id}:{trade_no}"
+                if trade_no
+                else f"newebpay_period:{clean_order_id}:{auth_time or ''}:{ext_day or ''}"
+            )
+            claimed = database.claim_payment_transaction(
+                tx_key, clean_order_id, user_id, "NEWEBPAY_PERIOD",
+                plan_id=plan_id, trade_no=trade_no, amount=auth_amt
+            )
+            if claimed is False:
+                app.logger.info(f"[NewebPay Period Return] Idempotent guard skipped duplicate tx {tx_key}")
+                return "OK"
+
             if ext_day:
                 expiry_str = f"{ext_day} 23:59:59"
             else:
                 from datetime import datetime, timedelta, timezone
                 tz_tw = timezone(timedelta(hours=8))
                 expiry_str = (datetime.now(tz_tw) + timedelta(days=30)).strftime('%Y-%m-%d %H:%M:%S')
-            
+
             warning_note = "\n⚠️【重要提醒】系統限制每位用戶只能訂閱「一個」包月方案。如需更多額度，請於聊天室輸入「購買」並加購「單筆儲值」點數，請勿重複訂閱多個方案，以防被重複扣款。"
-            
-            if plan_id == "basic_single":
-                database.update_subscription(user_id, "BASIC", expiry_str)
-                msg_text = "🎉 [藍新訂閱] 感謝訂閱！升級為「小資玩家」定期定額方案，每月固定扣款，本月已開通 8 次智能健檢！" + warning_note
-            elif plan_id == "advanced_single":
-                database.update_subscription(user_id, "ADVANCED", expiry_str)
-                msg_text = "🎉 [藍新訂閱] 感謝訂閱！升級為「進階藏家」定期定額方案，每月固定扣款，本月已開通 50 次智能健檢！" + warning_note
-            elif plan_id == "business_single":
-                database.update_subscription(user_id, "BUSINESS", expiry_str)
-                msg_text = "🎉 [藍新訂閱] 感謝訂閱！升級為「商務旗艦」定期定額方案，每月固定扣款，本月已開通 150 次智能健檢！" + warning_note
-            else:
-                msg_text = "🎉 [藍新訂閱] 您的定期定額委託已成功建立並完成首期扣款！" + warning_note
-                
+
+            try:
+                if plan_id == "basic_single":
+                    database.update_subscription(user_id, "BASIC", expiry_str)
+                    msg_text = "🎉 [藍新訂閱] 感謝訂閱！升級為「小資玩家」定期定額方案，每月固定扣款，本月已開通 8 次智能健檢！" + warning_note
+                elif plan_id == "advanced_single":
+                    database.update_subscription(user_id, "ADVANCED", expiry_str)
+                    msg_text = "🎉 [藍新訂閱] 感謝訂閱！升級為「進階藏家」定期定額方案，每月固定扣款，本月已開通 50 次智能健檢！" + warning_note
+                elif plan_id == "business_single":
+                    database.update_subscription(user_id, "BUSINESS", expiry_str)
+                    msg_text = "🎉 [藍新訂閱] 感謝訂閱！升級為「商務旗艦」定期定額方案，每月固定扣款，本月已開通 150 次智能健檢！" + warning_note
+                else:
+                    msg_text = "🎉 [藍新訂閱] 您的定期定額委託已成功建立並完成首期扣款！" + warning_note
+
+                database.update_payment_order_status(
+                    order_id,
+                    'SUCCESS',
+                    trade_no=trade_no,
+                    pay_time=auth_time,
+                    amount=auth_amt
+                )
+            except Exception:
+                database.release_payment_transaction(tx_key)
+                raise
+
             # 取得最新額度資訊
             from datetime import datetime, timezone, timedelta
             tz_tw = timezone(timedelta(hours=8))
@@ -1135,26 +1388,22 @@ def newebpay_period_return():
             usage = int(user_state.get('usage', 0))
             purchased = int(user_state.get('purchased', 0))
             tier = user_state.get('tier', 'FREE')
-            
+
             rem_free = max(0, free_limit - usage)
             msg_text += f"\n\n---\n📊 目前最新額度狀態：\n⭐ 會員方案：{tier}\n🎁 當月方案額度剩餘：{rem_free} 次\n🪙 終身可用儲值點數：{purchased} 點"
-            
+
             try:
                 line_bot_api.push_message(user_id, TextSendMessage(text=msg_text))
             except Exception as e:
                 app.logger.error(f"Push message failed: {e}")
-        
-        # 標記訂單為支付成功，並記錄交易資訊
-        auth_time = result.get("AuthTime") or data.get("AuthTime")
-        auth_amt = result.get("AuthAmt") or data.get("AuthAmt")
-        trade_no = result.get("TradeNo") or data.get("TradeNo")
-        database.update_payment_order_status(
-            order_id, 
-            'SUCCESS', 
-            trade_no=trade_no, 
-            pay_time=auth_time, 
-            amount=auth_amt
-        )
+        else:
+            database.update_payment_order_status(
+                order_id,
+                'SUCCESS',
+                trade_no=trade_no,
+                pay_time=auth_time,
+                amount=auth_amt
+            )
     else:
         # 標記訂單為交易失敗
         database.update_payment_order_status(
@@ -1167,37 +1416,65 @@ def newebpay_period_return():
 @app.route("/ecpay/return", methods=["POST"])
 def ecpay_return():
     import ecpay_integration
-    import database
     
     if not ecpay_integration.verify_ecpay_callback(request.form):
         return "0|CheckMacValue Error", 400
         
     rtn_code = request.form.get("RtnCode")
     order_id = request.form.get("MerchantTradeNo")
+    trade_no = request.form.get("TradeNo")
+    trade_amt_raw = request.form.get("TradeAmt", 100)
     
     if rtn_code == "1":
+        if order_id:
+            existing_order = database.get_payment_order(order_id)
+            if existing_order and existing_order.get("status") == "SUCCESS":
+                app.logger.info(f"[ECPay Return] Duplicate SUCCESS ignored for order {order_id}")
+                return "1|OK"
+
         # 交易成功
         custom_field = request.form.get("CustomField1", "")
         parts = custom_field.split("|")
         if len(parts) == 2:
             user_id, plan_id = parts
-            
-            if plan_id == "point10":
-                trade_amt = int(request.form.get("TradeAmt", 100))
-                qty = trade_amt // 100
-                added_quota = qty * 10
-                database.add_purchased_quota(user_id, added_quota)
-                msg_text = f"🎉 感謝購買！您的 {added_quota} 次額度已入帳 (永久有效)。\n現在您可以繼續傳送照片進行智能文物健檢！"
-            elif plan_id == "basic_single":
-                database.update_subscription(user_id, "BASIC")
-                msg_text = "🎉 感謝訂閱！升級為「小資玩家」，本月擁有 15 次智能健檢，且人工鑑定折抵 100 元！"
-            elif plan_id == "advanced_single":
-                database.update_subscription(user_id, "ADVANCED")
-                msg_text = "🎉 感謝訂閱！升級為「進階藏家」，本月擁有 100 次智能健檢，且人工鑑定折抵 200 元！"
-            elif plan_id == "business_single":
-                database.update_subscription(user_id, "BUSINESS")
-                msg_text = "🎉 感謝訂閱！升級為「商務旗艦」，本月擁有 1000 次智能健檢，且人工鑑定折抵 300 元！"
-                
+            tx_key = f"ecpay:{order_id or trade_no}"
+            claimed = database.claim_payment_transaction(
+                tx_key, order_id, user_id, "ECPAY",
+                plan_id=plan_id, trade_no=trade_no, amount=trade_amt_raw
+            )
+            if claimed is False:
+                app.logger.info(f"[ECPay Return] Idempotent guard skipped duplicate tx {tx_key}")
+                return "1|OK"
+
+            try:
+                if plan_id == "point10":
+                    trade_amt = int(trade_amt_raw)
+                    qty = trade_amt // 100
+                    added_quota = qty * 10
+                    database.add_purchased_quota(user_id, added_quota)
+                    msg_text = f"🎉 感謝購買！您的 {added_quota} 次額度已入帳 (永久有效)。\n現在您可以繼續傳送照片進行智能文物健檢！"
+                elif plan_id == "basic_single":
+                    database.update_subscription(user_id, "BASIC")
+                    msg_text = "🎉 感謝訂閱！升級為「小資玩家」，本月擁有 8 次智能健檢，且人工鑑定折抵 100 元！"
+                elif plan_id == "advanced_single":
+                    database.update_subscription(user_id, "ADVANCED")
+                    msg_text = "🎉 感謝訂閱！升級為「進階藏家」，本月擁有 50 次智能健檢，且人工鑑定折抵 300 元！"
+                elif plan_id == "business_single":
+                    database.update_subscription(user_id, "BUSINESS")
+                    msg_text = "🎉 感謝訂閱！升級為「商務旗艦」，本月擁有 150 次智能健檢，且人工鑑定折抵 500 元！"
+
+                if order_id:
+                    database.update_payment_order_status(
+                        order_id,
+                        'SUCCESS',
+                        trade_no=trade_no,
+                        pay_time=request.form.get("PaymentDate"),
+                        amount=trade_amt_raw
+                    )
+            except Exception:
+                database.release_payment_transaction(tx_key)
+                raise
+
             # 取得最新額度資訊並附加在訊息後方
             from datetime import datetime, timezone, timedelta
             tz_tw = timezone(timedelta(hours=8))
@@ -1208,33 +1485,32 @@ def ecpay_return():
             usage = int(user_state.get('usage', 0))
             purchased = int(user_state.get('purchased', 0))
             tier = user_state.get('tier', 'FREE')
-            
+
             rem_free = max(0, free_limit - usage)
-            
+
             msg_text += f"\n\n---\n📊 目前最新額度狀態：\n⭐ 會員方案：{tier}\n🎁 當月方案額度剩餘：{rem_free} 次\n🪙 終身可用儲值點數：{purchased} 點"
-            
+
             # 主動推播給消費者
             try:
                 line_bot_api.push_message(user_id, TextSendMessage(text=msg_text))
             except Exception as e:
                 app.logger.error(f"Push message failed: {e}")
-                
-        if order_id:
+        elif order_id:
             database.update_payment_order_status(
-                order_id, 
-                'SUCCESS', 
-                trade_no=request.form.get("TradeNo"), 
-                pay_time=request.form.get("PaymentDate"), 
-                amount=request.form.get("TradeAmt")
+                order_id,
+                'SUCCESS',
+                trade_no=trade_no,
+                pay_time=request.form.get("PaymentDate"),
+                amount=trade_amt_raw
             )
     else:
         if order_id:
             database.update_payment_order_status(
                 order_id, 
                 'FAILED', 
-                trade_no=request.form.get("TradeNo"), 
+                trade_no=trade_no, 
                 pay_time=request.form.get("PaymentDate"), 
-                amount=request.form.get("TradeAmt")
+                amount=trade_amt_raw
             )
                 
     return "1|OK"
@@ -1254,6 +1530,7 @@ def build_staging_quick_reply(img_count):
 
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
+    cleanup_expired_staging()
     user_id = event.source.user_id
     user_msg = event.message.text.strip()
     
@@ -1271,28 +1548,16 @@ def handle_message(event):
     # 只要訊息包含這些字，就直接丟漂亮的卡片，不經過 Gemini
     price_keywords = ["收費", "費用", "價錢", "價目", "多少錢", "價格"]
     if any(k in user_msg for k in price_keywords):
-        flex_msg = get_price_flex()
-        messages = [flex_msg]
-        if user_id in user_images and len(user_images[user_id]) > 0:
-            user_images[user_id] = []
-            messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程（未扣除額度）。"))
+        messages = [get_price_flex()]
+        abort_staging_if_active(user_id, messages)
         line_bot_api.reply_message(event.reply_token, messages)
         return
         
     buy_keywords = ["購買", "儲值", "點數", "方案", "付費", "訂閱"]
     if any(k in user_msg for k in buy_keywords):
-        # 解決 Flask Context 失效問題 (這是背景執行緒)
-        railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")
-        if railway_domain:
-            host = f"https://{railway_domain}"
-        else:
-            host = "http://localhost:8080" # 備用
-            
-        flex_msg = get_subscription_flex(host, user_id)
-        messages = [flex_msg]
-        if user_id in user_images and len(user_images[user_id]) > 0:
-            user_images[user_id] = []
-            messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程（未扣除額度）。"))
+        host = get_public_host_url()
+        messages = [get_subscription_flex(host, user_id)]
+        abort_staging_if_active(user_id, messages)
         line_bot_api.reply_message(event.reply_token, messages)
         return
         
@@ -1307,12 +1572,15 @@ def handle_message(event):
         free_limit = int(user_state.get('free_limit', 3))
         usage = int(user_state.get('usage', 0))
         purchased = int(user_state.get('purchased', 0))
-        tier = user_state.get('tier', 'FREE')
+        tier = str(user_state.get('tier', 'FREE') or 'FREE').upper()
         expiry = user_state.get('expiry', '無') or '無'
         
         rem_free = max(0, free_limit - usage)
-        discounts = {'FREE': '無折扣', 'BASIC': '折抵 100 元', 'ADVANCED': '折抵 200 元', 'BUSINESS': '折抵 300 元'}
-        disc_text = discounts.get(tier, '無折扣')
+        if tier in SUBSCRIPTION_APPRAISAL_DISCOUNTS:
+            _, disc_amt = SUBSCRIPTION_APPRAISAL_DISCOUNTS[tier]
+            disc_text = f"折抵 {disc_amt} 元/件"
+        else:
+            disc_text = "無折扣"
         
         msg_text = (
             f"👤 您的會員狀態：\n"
@@ -1325,9 +1593,27 @@ def handle_message(event):
             f"💡 若額度不足，請輸入「購買」瀏覽升級方案。"
         )
         messages = [TextSendMessage(text=msg_text)]
-        if user_id in user_images and len(user_images[user_id]) > 0:
-            user_images[user_id] = []
-            messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程（未扣除額度）。"))
+        abort_staging_if_active(user_id, messages)
+        line_bot_api.reply_message(event.reply_token, messages)
+        return
+
+    history_keywords = ["歷史紀錄", "健檢紀錄", "查詢紀錄", "歷史健檢", "我的紀錄"]
+    if any(k in user_msg for k in history_keywords):
+        records = database.get_user_diagnoses(user_id)
+        if not records:
+            from linebot.models import QuickReply, QuickReplyButton, MessageAction
+            empty_msg = TextSendMessage(
+                text="📂 您目前尚未有已完成的 AI 文物健檢紀錄。\n\n點擊下方「AI文物健檢」即可上傳照片體驗初篩分析！",
+                quick_reply=QuickReply(items=[QuickReplyButton(action=MessageAction(label="開始 AI 文物健檢", text="AI文物健檢"))]),
+            )
+            messages = [empty_msg]
+            abort_staging_if_active(user_id, messages)
+            line_bot_api.reply_message(event.reply_token, messages)
+            return
+
+        host_url = get_public_host_url()
+        messages = [get_history_carousel_flex(records[:5], host_url)]
+        abort_staging_if_active(user_id, messages)
         line_bot_api.reply_message(event.reply_token, messages)
         return
         
@@ -1343,9 +1629,7 @@ def handle_message(event):
             "連結: https://line.me/R/ti/p/@640aodur"
         )
         messages = [TextSendMessage(text=msg)]
-        if user_id in user_images and len(user_images[user_id]) > 0:
-            user_images[user_id] = []
-            messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程（未扣除額度）。"))
+        abort_staging_if_active(user_id, messages)
         line_bot_api.reply_message(event.reply_token, messages)
         return
     # 1. 偵測是否要「切換人工」 (配合你的圖文選單按鈕)
@@ -1358,9 +1642,7 @@ def handle_message(event):
                  "連結: https://line.me/R/ti/p/@640aodur"
         )
         messages = [flex_msg, text_msg]
-        if user_id in user_images and len(user_images[user_id]) > 0:
-            user_images[user_id] = []
-            messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程（未扣除額度）。"))
+        abort_staging_if_active(user_id, messages)
         line_bot_api.reply_message(event.reply_token, messages)
         return
 
@@ -1385,7 +1667,7 @@ def handle_message(event):
         ])
         messages = [TextSendMessage(text=msg, quick_reply=quick_reply)]
         if user_id in user_images and len(user_images[user_id]) > 0:
-            user_images[user_id] = []
+            clear_user_staging(user_id)
             messages.append(TextSendMessage(text="⚠️ 已為您中斷先前的文物健檢流程並清空暫存（未扣除額度）。"))
         line_bot_api.reply_message(event.reply_token, messages)
         return
@@ -1457,22 +1739,19 @@ def handle_message(event):
                         messages_to_send.append(TextSendMessage(text=chunk))
             
             if card_filename:
-                railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")
-                if railway_domain:
-                    host_url = f"https://{railway_domain}"
-                else:
-                    from flask import has_request_context
-                    if has_request_context():
-                        host_url = request.host_url.rstrip("/")
-                    else:
-                        host_url = "http://localhost:8080"
+                host_url = get_public_host_url()
                 card_url = f"{host_url}/cards/{card_filename}"
                 messages_to_send.append(ImageSendMessage(original_content_url=card_url, preview_image_url=card_url))
 
             raw_prob = latest.get("probability")
             prob_val = int(raw_prob) if raw_prob is not None else 0
             is_rejected_result = "不在檢測項目內" in resp_text
-            result_qr = build_result_quick_reply(prob_val, is_rejected=is_rejected_result)
+            result_qr = build_result_quick_reply(
+                prob_val,
+                is_rejected=is_rejected_result,
+                title=latest.get("title"),
+                valuation=latest.get("valuation_text"),
+            )
             if result_qr and messages_to_send:
                 messages_to_send[-1].quick_reply = result_qr
             
@@ -1542,7 +1821,7 @@ def handle_message(event):
             
             # 3. 備份照片暫存並清空
             images_to_process = list(user_images[user_id])
-            user_images[user_id] = []
+            clear_user_staging(user_id)
             
             # 4. 啟動背景執行緒跑 Gemini 與圖卡繪製，完成後儲存，不主動 push
             def run_diagnosis_task():
@@ -1590,6 +1869,7 @@ def handle_message(event):
                             except Exception as json_err:
                                 logging.warning(f"Structured JSON validation fallback triggered: {json_err}")
 
+                    details_payload = None
                     if parsed_result is not None:
                         is_rejected = not parsed_result.is_valid_antique
                         title = parsed_result.title.strip("，,。 「」[]").strip() or "古文物物件"
@@ -1608,6 +1888,15 @@ def handle_message(event):
                             else classify_category(title, parsed_result.analysis_text)
                         )
                         resp_text = format_diagnosis_report(parsed_result, prob_num, valuation)
+                        details_payload = {
+                            "sub_scores": parsed_result.sub_scores.model_dump(),
+                            "positive_features": parsed_result.positive_features,
+                            "red_flags": parsed_result.red_flags,
+                            "missing_photo_angles": parsed_result.missing_photo_angles,
+                            "major_modern_fake_detected": parsed_result.major_modern_fake_detected,
+                            "photo_sufficiency": parsed_result.photo_sufficiency,
+                            "model_name": gemini_model_name,
+                        }
                     else:
                         # 相容舊版文字輸出格式（如單元測試或降級相容回應）
                         logging.warning("Falling back to legacy text parsing for diagnosis response.")
@@ -1673,7 +1962,8 @@ def handle_message(event):
                             was_purchased_quota = was_purchased
                     
                     database.complete_diagnosis_record(
-                        record_id, cat, title, prob_num, valuation, val_min, val_max, card_filename, resp_text
+                        record_id, cat, title, prob_num, valuation, val_min, val_max, card_filename, resp_text,
+                        details_json=details_payload
                     )
                 except Exception as bg_err:
                     logging.error(f"Background handler error in run_diagnosis_task: {bg_err}")
@@ -1697,9 +1987,7 @@ def handle_message(event):
             return
 
         # 將用戶輸入的文字視為物件說明加入暫存
-        if user_id not in user_images:
-            user_images[user_id] = []
-        user_images[user_id].append(user_msg)
+        stage_user_item(user_id, user_msg)
         
         # 統計目前暫存庫內數量
         img_count = sum(1 for item in user_images[user_id] if isinstance(item, dict))
@@ -1710,6 +1998,7 @@ def handle_message(event):
 
 @handler.add(MessageEvent, message=ImageMessage)
 def handle_image(event):
+    cleanup_expired_staging()
     user_id = event.source.user_id
     current_mode = database.get_user_mode(user_id)
 
@@ -1738,11 +2027,12 @@ def handle_image(event):
                     )
                 return
 
-        # 取得圖片內容 (不論在哪個模式，都先暫存起來，防呆)
+        # 取得圖片內容 (不論在哪個模式，都先壓縮並暫存起來，防呆)
         message_content = line_bot_api.get_message_content(event.message.id)
         image_bytes = b""
         for chunk in message_content.iter_content():
             image_bytes += chunk
+        image_bytes = optimize_image_for_ai(image_bytes)
 
         # 構建 Gemini 支援的圖片格式
         image_part = {
@@ -1751,9 +2041,7 @@ def handle_image(event):
         }
 
         # 存入該用戶的暫存區
-        if user_id not in user_images:
-            user_images[user_id] = []
-        user_images[user_id].append(image_part)
+        stage_user_item(user_id, image_part)
 
         # 統計目前暫存庫內數量
         img_count = sum(1 for item in user_images[user_id] if isinstance(item, dict))
@@ -1763,7 +2051,7 @@ def handle_image(event):
         if current_mode == "AI":
             if check_quota_and_notify(user_id, event.reply_token):
                 # 清空該用戶的暫存照片並退回人工模式
-                user_images[user_id] = []
+                clear_user_staging(user_id)
                 database.set_user_mode(user_id, "HUMAN")
                 return
             msg = f"✅ 已收到照片 (目前暫存 {img_count} 張照片, {text_count} 則說明)。\n\n請問還有其他角度（如底部、特寫）或文字補充嗎？\n若已傳送完畢，請點擊下方『開始健檢』或輸入「開始健檢」以取得分析結果。"
@@ -1779,9 +2067,11 @@ def handle_image(event):
 
 @app.route("/admin/lookup/<order_id>")
 def admin_lookup(order_id):
+    if not session.get("admin_logged_in", False):
+        return "<h3>未授權，請先<a href='/admin'>登入管理員後台</a>。</h3>", 403
     order_info = database.get_payment_order(order_id)
     if not order_info:
-        return f"<h3>找不到此商店訂單編號: {order_id}</h3>", 404
+        return f"<h3>找不到此商店訂單編號: {escape(order_id)}</h3>", 404
         
     user_id = order_info['user_id']
     plan_id = order_info['plan_id']
@@ -1794,21 +2084,23 @@ def admin_lookup(order_id):
     
     html = f"""
     <h2>🔍 訂單與客戶對照結果</h2>
-    <p><b>商店訂單編號 (Order ID):</b> {order_id}</p>
-    <p><b>客戶 LINE User ID:</b> {user_id}</p>
-    <p><b>訂購方案 (Plan ID):</b> {plan_id}</p>
+    <p><b>商店訂單編號 (Order ID):</b> {escape(order_id)}</p>
+    <p><b>客戶 LINE User ID:</b> {escape(user_id)}</p>
+    <p><b>訂購方案 (Plan ID):</b> {escape(plan_id)}</p>
     <hr>
     <h3>📊 目前該用戶在資料庫的狀態：</h3>
-    <p><b>目前方案等級:</b> {user_state.get('tier', 'FREE')}</p>
-    <p><b>當月方案已用額度:</b> {user_state.get('usage', 0)} 次</p>
-    <p><b>儲值備用點數:</b> {user_state.get('purchased', 0)} 點</p>
-    <p><b>當前客服狀態:</b> {user_state.get('current_mode', 'HUMAN')}</p>
-    <p><b>方案到期時間:</b> {user_state.get('expiry', '無')}</p>
+    <p><b>目前方案等級:</b> {escape(str(user_state.get('tier', 'FREE')))}</p>
+    <p><b>當月方案已用額度:</b> {escape(str(user_state.get('usage', 0)))} 次</p>
+    <p><b>儲值備用點數:</b> {escape(str(user_state.get('purchased', 0)))} 點</p>
+    <p><b>當前客服狀態:</b> {escape(str(user_state.get('current_mode', 'HUMAN')))}</p>
+    <p><b>方案到期時間:</b> {escape(str(user_state.get('expiry', '無')))}</p>
     """
     return html
 
 @app.route("/admin/upgrade/<user_id>/<tier>")
 def admin_upgrade(user_id, tier):
+    if not session.get("admin_logged_in", False):
+        return "<h3>未授權，請先<a href='/admin'>登入管理員後台</a>。</h3>", 403
     if tier not in ["BASIC", "ADVANCED", "BUSINESS", "FREE"]:
         return "無效的方案等級", 400
         
@@ -1833,10 +2125,12 @@ def admin_upgrade(user_id, tier):
     except Exception as e:
         app.logger.error(f"Push message failed: {e}")
         
-    return f"<h3>成功將用戶 {user_id} 變更為 {tier}！已發送 LINE 通知。</h3>"
+    return f"<h3>成功將用戶 {escape(user_id)} 變更為 {escape(tier)}！已發送 LINE 通知。</h3>"
 
 @app.route("/admin/debug_user/<user_id>")
 def admin_debug_user(user_id):
+    if not session.get("admin_logged_in", False):
+        return "<h3>未授權，請先<a href='/admin'>登入管理員後台</a>。</h3>", 403
     import datetime
     tz_tw = datetime.timezone(datetime.timedelta(hours=8))
     server_now = datetime.datetime.now(tz_tw)
@@ -1848,10 +2142,10 @@ def admin_debug_user(user_id):
             cur.execute("SELECT * FROM users WHERE user_id = %s", (user_id,))
             row = cur.fetchone()
             if not row:
-                return f"找不到此用戶。伺服器時間為: {server_now}", 404
+                return f"找不到此用戶。伺服器時間為: {escape(str(server_now))}", 404
             # 轉換為 dict
             data = dict(row)
-            return f"<h3>用戶 {user_id} 的原始資料庫資料：</h3><pre>{data}</pre><p>伺服器目前時間: {server_now}</p>"
+            return f"<h3>用戶 {escape(user_id)} 的原始資料庫資料：</h3><pre>{escape(str(data))}</pre><p>伺服器目前時間: {escape(str(server_now))}</p>"
     finally:
         conn.close()
 
@@ -1902,9 +2196,11 @@ def admin_page():
 
 @app.route("/admin/login", methods=["POST"])
 def admin_login():
-    password = request.form.get("password")
-    admin_password = os.getenv("ADMIN_PASSWORD", "1931sf1164")
-    if password == admin_password:
+    password = request.form.get("password") or ""
+    admin_password = os.getenv("ADMIN_PASSWORD")
+    if not admin_password:
+        return render_admin(logged_in=False, error="系統尚未設定 ADMIN_PASSWORD 環境變數，請聯絡系統管理員。")
+    if secrets.compare_digest(password, admin_password):
         session["admin_logged_in"] = True
         return redirect("/admin")
     else:
@@ -2112,6 +2408,28 @@ def admin_api_analytics():
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
 
+@app.route("/admin/api/review_diagnosis", methods=["POST"])
+def admin_api_review_diagnosis():
+    if not session.get("admin_logged_in", False):
+        return jsonify({"success": False, "message": "未授權"}), 403
+
+    data = request.get_json() or {}
+    record_id = data.get("record_id")
+    expert_verdict = data.get("expert_verdict", "")
+    expert_note = data.get("expert_note")
+    if not record_id:
+        return jsonify({"success": False, "message": "缺少 record_id"}), 400
+    try:
+        updated = database.update_diagnosis_review(int(record_id), expert_verdict, expert_note)
+        if not updated:
+            return jsonify({"success": False, "message": "找不到該筆紀錄"}), 404
+        return jsonify({"success": True})
+    except ValueError as ve:
+        return jsonify({"success": False, "message": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
 @app.route("/admin/api/export_csv", methods=["GET"])
 def admin_api_export_csv():
     if not session.get("admin_logged_in", False):
@@ -2133,10 +2451,19 @@ def admin_api_export_csv():
         writer = csv.writer(output)
         writer.writerow([
             "紀錄編號", "LINE使用者ID", "LINE暱稱", "類別", "文物名稱", 
-            "真品機率", "估值區間描述", "估值下限(TWD)", "估值上限(TWD)", "鑑定時間"
+            "真品機率", "工藝痕跡分", "皮殼包漿分", "形制紋飾分", "材質特徵分",
+            "估值區間描述", "估值下限(TWD)", "估值上限(TWD)", "專家覆核結果", "覆核備註", "鑑定時間"
         ])
         
+        verdict_labels = {"GENUINE": "確認真品", "FAKE": "判定仿品", "UNCERTAIN": "存疑待定"}
         for r in records:
+            details = r.get("details_json")
+            if isinstance(details, str):
+                try:
+                    details = json.loads(details)
+                except Exception:
+                    details = None
+            ss = (details.get("sub_scores") or {}) if isinstance(details, dict) else {}
             writer.writerow([
                 r.get("id"),
                 r.get("user_id"),
@@ -2144,9 +2471,15 @@ def admin_api_export_csv():
                 r.get("category") or "其他",
                 r.get("title") or "古文物",
                 f"{r.get('probability')}%",
+                ss.get("craftsmanship", ""),
+                ss.get("aging_patina", ""),
+                ss.get("style_authenticity", ""),
+                ss.get("material_consistency", ""),
                 r.get("valuation_text"),
                 r.get("val_min"),
                 r.get("val_max"),
+                verdict_labels.get(r.get("expert_verdict") or "", "未覆核"),
+                r.get("expert_note") or "",
                 r.get("formatted_date")
             ])
             

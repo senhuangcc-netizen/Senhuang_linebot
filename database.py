@@ -1,19 +1,109 @@
 import os
+import json
+import threading
 import psycopg2
 from psycopg2.extras import DictCursor
+from psycopg2.pool import ThreadedConnectionPool
+
+_pool_lock = threading.Lock()
+_db_pool = None
+_pool_dsn = None
+_tz_initialized_conns = set()
+
+
+class _PooledConnection:
+    """包裝連線池借出的 psycopg2 連線，使既有的 conn.close() 呼叫能安全歸還連線至連線池。"""
+
+    def __init__(self, pool, conn):
+        self._pool = pool
+        self._conn = conn
+        self._returned = False
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._returned:
+            return
+        self._returned = True
+        is_broken = bool(getattr(self._conn, "closed", 0))
+        if not is_broken:
+            try:
+                self._conn.rollback()
+            except Exception:
+                is_broken = True
+        try:
+            self._pool.putconn(self._conn, close=is_broken)
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def close_db_pool():
+    """關閉目前資料庫連線池（供測試或服務結束使用）。"""
+    global _db_pool, _pool_dsn
+    with _pool_lock:
+        if _db_pool is not None:
+            try:
+                _db_pool.closeall()
+            except Exception:
+                pass
+            _db_pool = None
+            _pool_dsn = None
+        _tz_initialized_conns.clear()
+
 
 def get_connection():
+    global _db_pool, _pool_dsn
     db_url = os.environ.get("DATABASE_URL")
     if not db_url:
         print("WARNING: DATABASE_URL not found. Database functionality will fail if not deployed on Railway with DB attached.")
         return None
-    conn = psycopg2.connect(db_url, cursor_factory=DictCursor)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SET TIMEZONE='Asia/Taipei';")
-    except Exception as e:
-        print(f"Failed to set database session timezone: {e}")
-    return conn
+
+    with _pool_lock:
+        if _db_pool is None or _pool_dsn != db_url:
+            if _db_pool is not None:
+                try:
+                    _db_pool.closeall()
+                except Exception:
+                    pass
+            max_conns = int(os.getenv("DB_POOL_MAX", "15"))
+            _db_pool = ThreadedConnectionPool(
+                minconn=1,
+                maxconn=max_conns,
+                dsn=db_url,
+                cursor_factory=DictCursor,
+            )
+            _pool_dsn = db_url
+            _tz_initialized_conns.clear()
+        pool = _db_pool
+
+    conn = pool.getconn()
+    if getattr(conn, "closed", 0):
+        pool.putconn(conn, close=True)
+        conn = pool.getconn()
+
+    conn_id = id(conn)
+    if conn_id not in _tz_initialized_conns:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET TIMEZONE='Asia/Taipei';")
+            conn.commit()
+            _tz_initialized_conns.add(conn_id)
+        except Exception as e:
+            print(f"Failed to set database session timezone: {e}")
+    return _PooledConnection(pool, conn)
 
 def init_db():
     conn = get_connection()
@@ -73,10 +163,28 @@ def init_db():
                     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
-            # 擴充新欄位: 健檢評分卡圖片檔名
+            # 擴充新欄位: 健檢評分卡圖片檔名、狀態、完整報告、結構化四維度明細與專家覆核欄位（純新增欄位，不影響既有帳目資料）
             cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS card_filename TEXT;")
             cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'COMPLETED';")
             cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS report_text TEXT;")
+            cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS details_json JSONB;")
+            cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS expert_verdict TEXT;")
+            cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS expert_note TEXT;")
+            cur.execute("ALTER TABLE diagnosis_records ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;")
+
+            # 建立金流交易冪等紀錄表（防止藍新/綠界重試通知導致重複加點）
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS processed_transactions (
+                    tx_key TEXT PRIMARY KEY,
+                    order_id TEXT,
+                    user_id TEXT NOT NULL,
+                    gateway TEXT NOT NULL,
+                    plan_id TEXT,
+                    trade_no TEXT,
+                    amount INTEGER,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
             
             # 執行資料庫欄位遷移：將既存的 TIMESTAMP 改為 TIMESTAMPTZ 並指定以 UTC 解析
             cur.execute("""
@@ -96,23 +204,7 @@ def init_db():
             if row and row['data_type'] == 'timestamp without time zone':
                 cur.execute("ALTER TABLE payment_orders ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'UTC';")
                 print("Successfully migrated payment_orders.created_at to TIMESTAMPTZ")
-            
-            # 自動配對與修補歷史紀錄中 card_filename 為 NULL 的項目
-            try:
-                cur.execute("SELECT id FROM diagnosis_records WHERE card_filename IS NULL ORDER BY id ASC")
-                null_rows = cur.fetchall()
-                if null_rows and os.path.exists("cards"):
-                    card_files = sorted(
-                        [f for f in os.listdir("cards") if f.startswith("card_") and f.endswith(".png")],
-                        key=lambda x: os.path.getmtime(os.path.join("cards", x))
-                    )
-                    if card_files:
-                        for idx, row in enumerate(null_rows):
-                            file_idx = idx % len(card_files)
-                            cur.execute("UPDATE diagnosis_records SET card_filename = %s WHERE id = %s", (card_files[file_idx], row['id']))
-            except Exception as patch_err:
-                print(f"Error retrofitting null card filenames: {patch_err}")
-                
+
         conn.commit()
         print("Database initialized successfully.")
     except Exception as e:
@@ -249,68 +341,93 @@ def get_user_status_data(user_id, month_str):
 
 def consume_quota(user_id, month_str):
     """
-    動態扣除額度 (優先扣月免費、再扣買斷額度)
-    回傳: (is_success, 剩餘月免費用量, 剩餘買斷額度)
+    動態扣除額度 (優先扣月免費、再扣買斷額度)，透過資料列鎖確保高併發帳務正確性。
+    回傳: (is_success, 剩餘月免費用量, 剩餘買斷額度, was_purchased)
     """
+    import datetime
+
+    # 先執行月度重置檢查與方案期限判定
+    data = get_user_status_data(user_id, month_str)
+    free_limit = int(data.get("free_limit", 3))
+
     conn = get_connection()
     if not conn:
         return (False, 0, 0, False)
     try:
-        # 先取得狀態
-        data = get_user_status_data(user_id, month_str)
-        free_limit = int(data.get("free_limit", 3))
-        usage = int(data.get("usage", 0))
-        purchased = int(data.get("purchased", 0))
-        
-        # 1. 判斷是否有免費額度可扣
-        if usage < free_limit:
-            new_usage = usage + 1
-            new_purchased = purchased
-            was_purchased = False
-        # 2. 無料可扣，判斷是否有付費額度可扣
-        elif purchased > 0:
-            new_usage = usage
-            new_purchased = purchased - 1
-            was_purchased = True
-        # 3. 皆無額度
-        else:
-            return (False, 0, 0, False)
+        tz_tw = datetime.timezone(datetime.timedelta(hours=8))
+        today_str = datetime.datetime.now(tz_tw).strftime('%Y-%m-%d')
 
-        # 更新資料庫
         with conn.cursor() as cur:
+            # 確保新用戶資料列存在後再鎖定更新
             cur.execute("""
-                UPDATE users 
+                INSERT INTO users (user_id, usage_month, usage_count, purchased_quota)
+                VALUES (%s, %s, 0, 0)
+                ON CONFLICT (user_id) DO NOTHING
+            """, (user_id, today_str))
+
+            cur.execute("""
+                SELECT usage_count, purchased_quota
+                FROM users
+                WHERE user_id = %s
+                FOR UPDATE
+            """, (user_id,))
+            row = cur.fetchone()
+            usage = int((row['usage_count'] if row else data.get("usage", 0)) or 0)
+            purchased = int((row['purchased_quota'] if row else data.get("purchased", 0)) or 0)
+
+            if usage < free_limit:
+                new_usage = usage + 1
+                new_purchased = purchased
+                was_purchased = False
+            elif purchased > 0:
+                new_usage = usage
+                new_purchased = purchased - 1
+                was_purchased = True
+            else:
+                conn.commit()
+                return (False, 0, 0, False)
+
+            cur.execute("""
+                UPDATE users
                 SET usage_count = %s, purchased_quota = %s
                 WHERE user_id = %s
             """, (new_usage, new_purchased, user_id))
         conn.commit()
-        
+
         return (True, max(0, free_limit - new_usage), new_purchased, was_purchased)
     finally:
         conn.close()
 
 def refund_quota(user_id, month_str, was_purchased):
     """
-    退還扣除的額度 (當健檢後續推送失敗或出錯時回滾)
+    退還扣除的額度 (當健檢後續推送失敗或出錯時原子回滾)
     """
     conn = get_connection()
     if not conn:
         return
     try:
-        data = get_user_status_data(user_id, month_str)
-        usage = int(data.get("usage", 0))
-        purchased = int(data.get("purchased", 0))
-        
-        if was_purchased:
-            new_usage = usage
-            new_purchased = purchased + 1
-        else:
-            new_usage = max(0, usage - 1)
-            new_purchased = purchased
-            
         with conn.cursor() as cur:
             cur.execute("""
-                UPDATE users 
+                SELECT usage_count, purchased_quota
+                FROM users
+                WHERE user_id = %s
+                FOR UPDATE
+            """, (user_id,))
+            row = cur.fetchone()
+            if not row:
+                return
+            usage = int(row['usage_count'] or 0)
+            purchased = int(row['purchased_quota'] or 0)
+
+            if was_purchased:
+                new_usage = usage
+                new_purchased = purchased + 1
+            else:
+                new_usage = max(0, usage - 1)
+                new_purchased = purchased
+
+            cur.execute("""
+                UPDATE users
                 SET usage_count = %s, purchased_quota = %s
                 WHERE user_id = %s
             """, (new_usage, new_purchased, user_id))
@@ -413,8 +530,50 @@ def get_payment_order(order_id):
     if not conn: return None
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT user_id, plan_id FROM payment_orders WHERE order_id = %s", (order_id,))
+            cur.execute("SELECT user_id, plan_id, status, trade_no, amount FROM payment_orders WHERE order_id = %s", (order_id,))
             return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def claim_payment_transaction(tx_key, order_id, user_id, gateway, plan_id=None, trade_no=None, amount=None):
+    """原子鎖定交易識別鍵，防止金流 Webhook 重試造成重複加點或重複處理。"""
+    if order_id and "_" in order_id:
+        order_id = order_id.split("_")[0]
+    conn = get_connection()
+    if not conn:
+        return True
+    try:
+        clean_amount = None
+        if amount is not None and str(amount).strip() != "":
+            try:
+                clean_amount = int(amount)
+            except (TypeError, ValueError):
+                clean_amount = None
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO processed_transactions (tx_key, order_id, user_id, gateway, plan_id, trade_no, amount)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tx_key) DO NOTHING
+                RETURNING tx_key
+            """, (tx_key, order_id, user_id, gateway, plan_id, trade_no, clean_amount))
+            row = cur.fetchone()
+        conn.commit()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def release_payment_transaction(tx_key):
+    """若入帳過程在完成前發生異常，釋放交易鎖以便金流重試補入帳。"""
+    conn = get_connection()
+    if not conn:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM processed_transactions WHERE tx_key = %s", (tx_key,))
+        conn.commit()
     finally:
         conn.close()
 
@@ -482,7 +641,9 @@ def get_user_diagnoses(user_id):
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT id, category, title, probability, valuation_text, val_min, val_max, card_filename, TO_CHAR(created_at, 'YYYY/MM/DD HH24:MI:SS') as formatted_date
+                SELECT id, category, title, probability, valuation_text, val_min, val_max, card_filename,
+                       details_json, expert_verdict, expert_note,
+                       TO_CHAR(created_at, 'YYYY/MM/DD HH24:MI:SS') as formatted_date
                 FROM diagnosis_records
                 WHERE user_id = %s AND status = 'COMPLETED'
                 ORDER BY created_at DESC
@@ -564,18 +725,53 @@ def create_pending_diagnosis(user_id, display_name):
     finally:
         conn.close()
 
-def complete_diagnosis_record(record_id, category, title, probability, valuation_text, val_min, val_max, card_filename, report_text):
+def complete_diagnosis_record(record_id, category, title, probability, valuation_text, val_min, val_max, card_filename, report_text, details_json=None):
     conn = get_connection()
     if not conn: return
     try:
+        serialized_details = json.dumps(details_json, ensure_ascii=False) if details_json is not None else None
         with conn.cursor() as cur:
             cur.execute("""
                 UPDATE diagnosis_records 
                 SET category = %s, title = %s, probability = %s, valuation_text = %s, 
-                    val_min = %s, val_max = %s, card_filename = %s, report_text = %s, status = 'COMPLETED'
+                    val_min = %s, val_max = %s, card_filename = %s, report_text = %s,
+                    details_json = %s::jsonb, status = 'COMPLETED'
                 WHERE id = %s
-            """, (category, title, probability, valuation_text, val_min, val_max, card_filename, report_text, record_id))
+            """, (category, title, probability, valuation_text, val_min, val_max, card_filename, report_text, serialized_details, record_id))
             conn.commit()
+    finally:
+        conn.close()
+
+
+def update_diagnosis_review(record_id, expert_verdict, expert_note=None):
+    """更新專人實體覆核結果（僅異動檢測紀錄覆核欄位，完全不影響帳務資料）。"""
+    allowed = {"", "GENUINE", "FAKE", "UNCERTAIN"}
+    verdict_norm = (expert_verdict or "").strip().upper()
+    if verdict_norm not in allowed:
+        raise ValueError("Invalid expert_verdict")
+
+    conn = get_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            if verdict_norm == "":
+                cur.execute("""
+                    UPDATE diagnosis_records
+                    SET expert_verdict = NULL, expert_note = NULL, reviewed_at = NULL
+                    WHERE id = %s
+                    RETURNING id
+                """, (record_id,))
+            else:
+                cur.execute("""
+                    UPDATE diagnosis_records
+                    SET expert_verdict = %s, expert_note = %s, reviewed_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                    RETURNING id
+                """, (verdict_norm, (expert_note or "").strip() or None, record_id))
+            row = cur.fetchone()
+            conn.commit()
+            return row is not None
     finally:
         conn.close()
 
@@ -613,7 +809,11 @@ def get_latest_diagnosis_record(user_id):
 def get_analytics_summary(date_range='30days'):
     conn = get_connection()
     if not conn:
-        return {"total": 0, "avg_prob": 0, "total_val": 0, "categories": {}, "probabilities": {}, "timeline": []}
+        return {
+            "total": 0, "avg_prob": 0, "total_val": 0,
+            "categories": {}, "probabilities": {}, "timeline": [],
+            "review_stats": {"reviewed_total": 0, "genuine_count": 0, "fake_count": 0, "uncertain_count": 0, "accuracy_pct": None}
+        }
         
     time_filter = "WHERE status = 'COMPLETED'"
     if date_range == 'today':
@@ -681,14 +881,42 @@ def get_analytics_summary(date_range='30days'):
                 ORDER BY date ASC
             """)
             timeline = [{"date": r[0], "count": r[1]} for r in cur.fetchall()]
-            
+
+            # 5. 專家覆核與 AI 命中率統計
+            cur.execute(f"""
+                SELECT
+                    COUNT(*) FILTER (WHERE expert_verdict IN ('GENUINE', 'FAKE', 'UNCERTAIN')),
+                    COUNT(*) FILTER (WHERE expert_verdict = 'GENUINE'),
+                    COUNT(*) FILTER (WHERE expert_verdict = 'FAKE'),
+                    COUNT(*) FILTER (WHERE expert_verdict = 'UNCERTAIN'),
+                    COUNT(*) FILTER (WHERE (expert_verdict = 'GENUINE' AND probability >= 50) OR (expert_verdict = 'FAKE' AND probability < 50)),
+                    COUNT(*) FILTER (WHERE expert_verdict IN ('GENUINE', 'FAKE'))
+                FROM diagnosis_records
+                {time_filter}
+            """)
+            rev_row = cur.fetchone()
+            reviewed_total = int(rev_row[0] or 0)
+            genuine_count = int(rev_row[1] or 0)
+            fake_count = int(rev_row[2] or 0)
+            uncertain_count = int(rev_row[3] or 0)
+            matched_count = int(rev_row[4] or 0)
+            binary_total = int(rev_row[5] or 0)
+            accuracy_pct = round(matched_count / binary_total * 100, 1) if binary_total > 0 else None
+
             return {
                 "total": total,
                 "avg_prob": round(float(avg_prob), 1),
                 "total_val": int(total_val),
                 "categories": categories,
                 "probabilities": probabilities,
-                "timeline": timeline
+                "timeline": timeline,
+                "review_stats": {
+                    "reviewed_total": reviewed_total,
+                    "genuine_count": genuine_count,
+                    "fake_count": fake_count,
+                    "uncertain_count": uncertain_count,
+                    "accuracy_pct": accuracy_pct,
+                }
             }
     finally:
         conn.close()
@@ -710,7 +938,10 @@ def get_recent_diagnoses(date_range='all', limit=50):
     try:
         with conn.cursor() as cur:
             cur.execute(f"""
-                SELECT id, user_id, display_name, category, title, probability, valuation_text, val_min, val_max, card_filename, TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') as formatted_date
+                SELECT id, user_id, display_name, category, title, probability, valuation_text, val_min, val_max, card_filename,
+                       details_json, expert_verdict, expert_note,
+                       TO_CHAR(reviewed_at, 'YYYY-MM-DD HH24:MI:SS') as reviewed_at_str,
+                       TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') as formatted_date
                 FROM diagnosis_records
                 {time_filter}
                 ORDER BY created_at DESC
