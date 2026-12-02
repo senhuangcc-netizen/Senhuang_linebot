@@ -62,22 +62,34 @@ class TestDiagnosisCalibration(unittest.TestCase):
             major_modern_fake_detected=True,
         )
         prob = app.calculate_calibrated_probability(fake)
-        # Weighted is 60, capped at 44, minus 3*(2-1)=41
-        self.assertEqual(prob, 41)
-        self.assertLessEqual(prob, 44)
+        # Weighted is 60, capped at 45 without double-penalizing red_flags
+        self.assertEqual(prob, 45)
+        self.assertLessEqual(prob, 45)
+
+    def test_calibrated_probability_ceramic_borderline_no_double_penalty(self):
+        ceramic = make_schema(
+            category="陶瓷",
+            title="宋官窯風格青釉貫耳瓶",
+            sub_scores={"craftsmanship": 64, "aging_patina": 58, "style_authenticity": 65, "material_consistency": 62},
+            red_flags=["底足未見全貌", "釉面反光需實物檢視", "名窯存世稀少需儀器複檢"],
+            major_modern_fake_detected=False,
+            photo_sufficiency="partial",
+        )
+        # 0.30*64 + 0.20*58 + 0.25*65 + 0.25*62 = 62.55 -> 63 (no double penalty!)
+        self.assertEqual(app.calculate_calibrated_probability(ceramic), 63)
 
     def test_calibrated_probability_photo_sufficiency_caps(self):
         poor = make_schema(
             sub_scores={"craftsmanship": 90, "aging_patina": 90, "style_authenticity": 90, "material_consistency": 90},
             photo_sufficiency="poor",
         )
-        self.assertEqual(app.calculate_calibrated_probability(poor), 62)
+        self.assertEqual(app.calculate_calibrated_probability(poor), 68)
 
         partial = make_schema(
             sub_scores={"craftsmanship": 90, "aging_patina": 90, "style_authenticity": 90, "material_consistency": 90},
             photo_sufficiency="partial",
         )
-        self.assertEqual(app.calculate_calibrated_probability(partial), 82)
+        self.assertEqual(app.calculate_calibrated_probability(partial), 85)
 
         sufficient = make_schema(
             sub_scores={"craftsmanship": 92, "aging_patina": 90, "style_authenticity": 88, "material_consistency": 90},
@@ -187,10 +199,9 @@ class TestDiagnosisCalibration(unittest.TestCase):
         with patch("threading.Thread", SyncThread):
             app.handle_message(mock_event)
 
-        # Weighted = 0.3*40 + 0.3*35 + 0.2*45 + 0.2*40 = 12 + 10.5 + 9 + 8 = 39.5 -> 40;
-        # major_modern_fake_detected=True & 2 red_flags -> min(40,44) - 3 = 37
+        # Ceramic weights: 0.30*40 + 0.20*35 + 0.25*45 + 0.25*40 = 40.25 -> 40 (<= 45, no double penalty)
         mock_card.generate_ig_card.assert_called_once_with(
-            "U_STRUCT", "清乾隆青花纏枝蓮紋盤", "37%", "TWD 12,000~28,000", b"img_bytes", user_name="Roger Lu"
+            "U_STRUCT", "清乾隆青花纏枝蓮紋盤", "40%", "TWD 12,000~28,000", b"img_bytes", user_name="Roger Lu"
         )
         mock_db.consume_quota.assert_called_once()
         mock_db.complete_diagnosis_record.assert_called_once()
@@ -198,12 +209,12 @@ class TestDiagnosisCalibration(unittest.TestCase):
         self.assertEqual(call_args[0], 999)
         self.assertEqual(call_args[1], "陶瓷")
         self.assertEqual(call_args[2], "清乾隆青花纏枝蓮紋盤")
-        self.assertEqual(call_args[3], 37)
+        self.assertEqual(call_args[3], 40)
         self.assertEqual(call_args[4], "TWD 12,000~28,000")
         self.assertEqual(call_args[5], 12000)
         self.assertEqual(call_args[6], 28000)
         self.assertEqual(call_args[7], "card_123.png")
-        self.assertIn("真品機率評估為：37%", call_args[8])
+        self.assertIn("真品機率評估為：40%", call_args[8])
         details_kw = mock_db.complete_diagnosis_record.call_args[1].get("details_json")
         self.assertIsInstance(details_kw, dict)
         self.assertEqual(details_kw["sub_scores"]["craftsmanship"], 40)

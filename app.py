@@ -486,7 +486,7 @@ class AntiqueDiagnosisSchema(BaseModel):
     sub_scores: SubScores = Field(..., description="四大鑑別維度評分")
     positive_features: List[str] = Field(default_factory=list, description="觀察到的正向符合時代特徵要點（繁體中文）")
     red_flags: List[str] = Field(default_factory=list, description="觀察到的疑點、現代機工或仿製破綻（繁體中文）")
-    major_modern_fake_detected: bool = Field(..., description="是否偵測到明顯現代機工、化學作舊、樹脂翻模或硬傷疑點")
+    major_modern_fake_detected: bool = Field(..., description="是否觀察到無可爭議的現代工業/化學仿製鐵證（如灌模合模線、雷射/高速機工崩口、現代網點印刷、樹脂氣泡、現代簡體/英文款或化學強酸浮色）；僅因存世稀少、光線偏亮或無法從平面照確認微觀老化絕不可設為 true")
     photo_sufficiency: Literal["sufficient", "partial", "poor"] = Field(..., description="照片清晰度與角度完整度：sufficient(充足)、partial(部分角度缺漏)、poor(模糊或角度不足)")
     missing_photo_angles: List[str] = Field(default_factory=list, description="若照片清晰度或角度不足，建議使用者補拍的具體部位（繁體中文，如底足胎骨、孔道內壁、背面銘文、側面切邊；充足時為空陣列）")
     analysis_text: str = Field(..., description="物件特徵初步客觀分析（繁體中文，180~300字，涵蓋器形、紋飾、皮殼/釉色、工藝痕跡與優缺點）")
@@ -495,29 +495,33 @@ class AntiqueDiagnosisSchema(BaseModel):
 
 
 def calculate_calibrated_probability(result: AntiqueDiagnosisSchema) -> int:
-    """根據四維度權重評分、現代仿品旗標、疑點數量與照片完整度計算校準後真品機率 (10%~95%)。"""
+    """根據品類專屬四維度加權、現代仿品鐵證上限與照片完整度計算校準後真品機率 (10%~95%)，避免對疑點重複扣分。"""
     s = result.sub_scores
-    weighted = round(
-        0.30 * s.craftsmanship
-        + 0.30 * s.aging_patina
-        + 0.20 * s.style_authenticity
-        + 0.20 * s.material_consistency
-    )
-    clean_flags = [f for f in result.red_flags if f and f.strip()]
-    num_flags = len(clean_flags)
-
-    if result.major_modern_fake_detected:
-        score = min(weighted, 44)
-        score -= 3 * max(0, num_flags - 1)
+    if result.category == "陶瓷":
+        # 瓷器平面照片較易受釉面反光影響，適度降低皮殼權重、強化器形與胎釉工藝權重
+        weighted = round(
+            0.30 * s.craftsmanship
+            + 0.20 * s.aging_patina
+            + 0.25 * s.style_authenticity
+            + 0.25 * s.material_consistency
+        )
     else:
-        score = weighted
-        if num_flags >= 2:
-            score -= min(12, 3 * (num_flags - 1))
+        weighted = round(
+            0.30 * s.craftsmanship
+            + 0.25 * s.aging_patina
+            + 0.25 * s.style_authenticity
+            + 0.20 * s.material_consistency
+        )
+
+    score = weighted
+    if result.major_modern_fake_detected:
+        # 僅在觀察到明確現代工藝/化工鐵證時封頂 45%，不對 red_flags 進行二次重複扣分
+        score = min(score, 45)
 
     if result.photo_sufficiency == "poor":
-        score = min(score, 62)
+        score = min(score, 68)
     elif result.photo_sufficiency == "partial":
-        score = min(score, 82)
+        score = min(score, 85)
 
     return max(10, min(95, int(score)))
 
@@ -811,23 +815,24 @@ SYSTEM_PROMPT = """
 
 # Core Rules
 1. 【絕對禁語】：在 `analysis_text` 中絕不直接下達「這是真品」或「這是贗品」的絕對性結論。
-2. 【嚴謹存疑與反趨中原則】：嚴格禁止因「禮貌、不確定或想給面子」而習慣性給出 70~80 分！古玩市場真品稀少、仿品居多，必須採取**寧嚴勿鬆、證據導向**立場：若看到任何現代工藝破綻、化學作舊或關鍵部位模糊看不清，必須誠實扣分並填入 `red_flags`。
+2. 【客觀就圖論證與反偏見原則】：嚴禁「兩極化偏見」——既不可因禮貌而一律給出 75%，也**絕不可僅因物件屬於稀世名窯或高價品類（如宋代官窯、鈞窯、汝窯、乾隆官窯粉彩、高古玉重器）民間真品稀少，就先入為主判低分（30~40 分）**！請完全依據照片呈現的器形、紋飾、胎土、工痕與老化特徵客觀給分；「存世稀少或高仿難辨」應落於 **55~68 分（建議實體儀器複檢區）**，而非直接視為現代仿品。
 3. 【單一物件原則】：使用者上傳多張照片通常是同一件物品的正面、背面、底足或不同局部細節。除非照片出現「截然不同的器物類別」（如一張是玉珮、另一張是佛牌），否則預設所有照片皆為同一物件的不同角度，進行綜合比對。不可因光線、背景或角度差異而拒答。
 4. 【市場估價原則（嚴禁錨定固定區間）】：必須在「假設此件物品經確認為真品」的前提下，依器物年代、窯口/師父名氣、級別（官窯/民窯/高古精品/普品）、品相完整度給出真實差異化的新台幣整數區間（`valuation_min_twd` 與 `valuation_max_twd`）。例如：清末民初一般民窯小件或普通老玉小飾件多為數千元至兩三萬元；明清精美玉雕或中高階老佛牌視名師與期數可達數萬至數十萬元；宋元明清精品瓷器、高古文化期重器或頂級名師早期佛牌則可能達數十萬至數百萬元。切勿千篇一律給出相近的中位數區間。
-5. 【拍攝光線校準與補拍指引】：請務必區分「環境光源反光（手機閃光燈、室內燈管或玻璃反光造成的亮斑）」與「器物本身的現代拋光賊光或化學亮光」；若為明顯拍照反光且工痕、形制與紋飾自然，請勿僅因拍攝反光而過度壓低 `aging_patina` 分數。若 `photo_sufficiency` 不是 `sufficient`，請務必於 `missing_photo_angles` 列出建議補拍的具體部位（如「底足胎骨」、「孔道內壁」、「背面切邊」、「銘文落款特寫」）。
+5. 【拍攝光線校準與瓷器釉面原則】：請務必區分「環境光源反光（手機閃光燈、室內燈管或玻璃反光造成的亮斑）」與「器物本身的現代拋光賊光或化學亮光」。尤其**古瓷器釉面在燈光下本就帶有反光，且平面照片難以看清顯微氣泡與自然老化**，若無明確現代泥胎、灌漿模線或化學顏料等硬傷，`aging_patina` 應落在 **55~72 分**，不可僅因拍照反光或看不清微觀老化就打 30~40 分。若 `photo_sufficiency` 不是 `sufficient`，請於 `missing_photo_angles` 列出建議補拍的具體部位（如「底足胎骨」、「孔道內壁」、「背面切邊」、「銘文落款特寫」）。
+6. 【鐵證旗標嚴格門檻】：`major_modern_fake_detected` **僅限**在照片中明確觀察到無可爭議的現代工業／化工仿製鐵證（如灌模合模線、電腦雷射／高速電磨崩口、印刷網點、樹脂氣泡、明顯現代化工假鏽或現代簡體／英文款）時才設為 `true`；若僅是「高仿難辨、需儀器測成分、存世稀少或照片細節不足」，**必須設為 `false`**。
 
 # 各品類視覺鑑定重點
 - 【古玉器】：重點檢視工痕（古法砣工之線條張力、進退刀深淺過渡與微崩口 vs 現代高速機工之呆板勻稱、弧度過順與過細線條）、皮殼包漿（長期盤玩或入土之溫潤油脂光澤 vs 拋光過亮賊光/噴砂霧面）、沁色（由表及裡沿綹裂自然滲透 vs 表面浮艷酸蝕染色）、孔洞（手工對鑽喇叭孔/拉絲痕 vs 現代直筒鑽孔）。
-- 【古陶瓷】：重點檢視底足胎骨（胎質疏鬆/緊緻度、火石紅自然過渡、旋削刀痕與粘砂）、釉面老化（自然溫潤寶光、開片紋理與氣泡層次 vs 酸咬啞光/油光賊光）、青花或彩料發色與繪畫筆法（自然暈散與時代筆意 vs 印刷/機械描繪感）。
+- 【古陶瓷】：重點檢視底足胎骨（胎質疏鬆/緊緻度、火石紅自然過渡、旋削刀痕與粘砂）、釉面質感（釉層肥厚感、開片走勢自然度與溫潤寶光 vs 酸咬啞光/浮艷現代釉）、青花或彩料發色與繪畫筆法（自然暈散與時代筆意 vs 印刷/機械描繪感）；注意勿將正常攝影高光反光誤判為現代新瓷賊光。
 - 【古佛牌】：重點檢視牌體老料（寺廟泥土/香灰/花粉/老金屬之自然收縮、氧化結晶、裂紋與油潤包漿 vs 現代樹脂翻模之膠感、氣泡孔洞與生硬染色）、模具特徵（老模立體度與手工切邊痕跡 vs 電腦雕模死板或翻模肉糊）、自然佩戴磨損是否合理（高點先磨、凹處積垢）。
 - 【古青銅器/金屬器】：重點檢視鏽層結構（自然礦物結晶鏽蝕入骨、多層次紅斑綠鏽與老包漿 vs 現代粘膠假鏽、漆面浮色、刷酸均勻假綠）、鑄造痕跡（傳統範線、墊片、敲擊修整痕 vs 現代失蠟精鑄或砂模顆粒感）、紋飾深淺轉折是否犀利自然。
 
-# 四維度評分標準 (0~100 分，嚴格拉開鑑別度)
-- `0~30` 分：出現明確現代機工、化學作舊、樹脂翻模、不符時代的材料或低劣仿製特徵（務必同時將 `major_modern_fake_detected` 設為 `true`）。
-- `31~50` 分：工藝呆板、包漿或發色極不自然、存在多項疑點，或與該時代真品風格偏差甚大。
-- `51~65` 分：特徵好壞參半、存在部分難以解釋的疑點，或僅有單一模糊遠照、缺少底足/切邊/孔道等關鍵細節而無法進一步確認（`photo_sufficiency` 標記為 `partial` 或 `poor`）。
-- `66~80` 分：多角度照片清楚且無明顯現代硬傷，工藝、材質與包漿大多符合該時代邏輯，具備實體送檢與儀器檢測價值。
-- `81~95` 分：多角度高清細節齊備（`photo_sufficiency` 為 `sufficient`），時代開門特徵極為明確且各維度表現高度一致，無明顯破綻。
+# 四維度評分標準 (0~100 分，建立清晰三段分流)
+- `15~42` 分：觀察到無可爭議的現代工業／化工仿製鐵證（同步將 `major_modern_fake_detected` 設為 `true`）。
+- `43~54` 分：雖無單一現代鐵證，但工藝明顯呆板、胎釉或皮殼生硬，與宣稱時代特徵偏差較大。
+- `55~68` 分：**高階存疑／需儀器實測區** — 形制與工藝具一定水準且無明確現代硬傷，但受限於平面照片無法檢視微觀老化／成分，或屬名窯高仿需透過實體儀器與專家上手才能定論（`major_modern_fake_detected` 設為 `false`）。
+- `69~82` 分：多項視覺特徵符合時代工藝與自然老化邏輯，開門傾向明確，具備高度實體送檢價值。
+- `83~95` 分：多角度高清細節齊備（`photo_sufficiency` 為 `sufficient`），時代開門特徵極為明確且各維度表現高度一致，無明顯破綻。
 
 請務必嚴格輸出符合系統指定 JSON Schema 的繁體中文分析結果。
 """
